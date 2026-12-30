@@ -183,7 +183,8 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_async("/add", add_form_route)
         .post_async("/add", add_route)
         .get_async("/list", list_route)
-        .get_async("/delete", delete_route)
+        .get_async("/delete", delete_form_route)
+        .post_async("/delete", delete_route)
         .get_async("/read", read_route)
         .run(req, env)
         .await
@@ -365,7 +366,7 @@ async fn list_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Respon
     reading_list_response(response)
 }
 
-async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+async fn delete_form_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
     let Some(config) = ctx.data.reading_list.as_ref() else {
         return reading_list_response(reading_list::service_error(
             500,
@@ -377,11 +378,39 @@ async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Resp
     }
     let url = req.url()?;
     let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-    let response = reading_list::handle_delete(
-        &config.list,
+    let response = reading_list::handle_delete_form(
         &config.tokens,
         query.get("token").map(String::as_str),
         query.get("id").map(String::as_str),
+    );
+    reading_list_response(response)
+}
+
+async fn delete_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let form = match req.form_data().await {
+        Ok(form) => form,
+        Err(_) => {
+            return reading_list_response(reading_list::bad_request(
+                "The form body could not be read.",
+            ))
+        }
+    };
+    let token = form.get_field("token");
+    let id = form.get_field("id");
+    let response = reading_list::handle_delete(
+        &config.list,
+        &config.tokens,
+        token.as_deref(),
+        id.as_deref(),
     )
     .await;
     reading_list_response(response)
@@ -621,12 +650,17 @@ async fn render_page_pdf(page: &BrowserPage, html: &str) -> std::result::Result<
         .map_err(|err| format_js_error(&err))?;
     let value = await_bounded(page.pdf(&options.into())).await?;
     let array = js_sys::Uint8Array::new(&value);
+    pdf_size_within_cap(array.length() as usize)?;
     let mut bytes = vec![0u8; array.length() as usize];
     array.copy_to(&mut bytes);
-    if bytes.len() > MAX_PDF_BYTES {
+    Ok(bytes)
+}
+
+fn pdf_size_within_cap(length: usize) -> std::result::Result<(), String> {
+    if length > MAX_PDF_BYTES {
         return Err("rendered pdf exceeds the byte cap".to_string());
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// The EPUB XHTML references images as `images/img-N.ext`; inline each as a
@@ -758,8 +792,8 @@ fn format_js_error(err: &JsValue) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bearer_matches, content_disposition, rate_limit_exceeded, rate_limit_failure_status,
-        status_for, Payload, RateLimitFailure,
+        bearer_matches, content_disposition, pdf_size_within_cap, rate_limit_exceeded,
+        rate_limit_failure_status, status_for, Payload, RateLimitFailure, MAX_PDF_BYTES,
     };
     use folio_rs::error::Error;
 
@@ -865,6 +899,12 @@ mod tests {
             header.contains("filename*=UTF-8''caf%C3%A9-story.epub"),
             "{header}"
         );
+    }
+
+    #[test]
+    fn pdf_size_cap_accepts_the_boundary_and_rejects_larger_bodies() {
+        assert!(pdf_size_within_cap(MAX_PDF_BYTES).is_ok());
+        assert!(pdf_size_within_cap(MAX_PDF_BYTES + 1).is_err());
     }
 
     #[test]
