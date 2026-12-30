@@ -2,4 +2,3 @@
 .cargo-home/
 worker/target/
 worker/build/
-worker/.preview-secrets*.json

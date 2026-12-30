@@ -88,41 +88,35 @@ inert (`folio-inert`); it has no bindings and is not a deploy target.
 
 ### Topology
 
-One production **Worker** named `folio` parents the dedicated **staging**
-**Worker Preview** named `staging`. The top-level target is inert
-(`folio-inert`). Local development uses `wrangler.local.toml` (`folio-local`).
+One production **Worker** named `folio` serves all traffic. The top-level
+target is inert (`folio-inert`). Local development uses `wrangler.local.toml`
+(`folio-local`).
 
 | Surface | Config | BROWSER | GENERATE_LIMIT namespace | LIST KV |
 | --- | --- | --- | --- | --- |
 | Top level (inert) | `wrangler.toml` | none | none | none |
 | Production Worker `folio` | `[env.production]` | yes | `1003` | production |
-| Staging Worker Preview `staging` | `[env.production.previews]` | yes | `1002` | staging |
 | Local development `folio-local` | `wrangler.local.toml` | yes | `1001` | local |
 
-Production is available at `https://folio.<subdomain>.workers.dev`. Staging is
-available at `https://staging-folio.<subdomain>.workers.dev` with automatic
-`X-Robots-Tag: noindex`. Both URLs are public; route controls and
-**capability URL** tokens remain required.
+Production is available at `https://folio.<subdomain>.workers.dev`. Route
+controls and **capability URL** tokens remain required.
 
 ### Provision the reading list
 
-1. Create one KV namespace for local development, one for the staging
-  **Worker Preview**, and one for production. Run each command with the
-  account for that surface:
+1. Create one KV namespace for local development and one for production. Run
+   each command with the account for that surface:
 
    ```sh
    npx wrangler@4.158.0 kv namespace create LIST
-   npx wrangler@4.158.0 kv namespace create LIST_STAGING
    npx wrangler@4.158.0 kv namespace create LIST_PRODUCTION
    ```
 
    Copy the IDs into `wrangler.toml` and `wrangler.local.toml`, replacing
-   `REPLACE_WITH_LIST_NAMESPACE_ID` (local),
-   `REPLACE_WITH_STAGING_LIST_NAMESPACE_ID` (Preview), and
+   `REPLACE_WITH_LIST_NAMESPACE_ID` (local) and
    `REPLACE_WITH_PRODUCTION_LIST_NAMESPACE_ID` (production). The deploy
    workflow stops while any placeholder remains in `wrangler.toml`.
 
-2. Generate three independent random 32-byte base64url values per surface
+2. Generate independent random 32-byte base64url values per surface
    (`FOLIO_API_TOKEN`, `ADD_TOKEN`, `LIST_TOKEN`). For example, run this
    command once for each token:
 
@@ -138,33 +132,10 @@ available at `https://staging-folio.<subdomain>.workers.dev` with automatic
    npx wrangler@4.158.0 secret put LIST_TOKEN --env production
    ```
 
-   Bootstrap the first **staging** **Worker Preview** with a git-ignored JSON
-   secrets file (JSON, not dotenv, so dollar signs are not expanded):
-
-   ```sh
-   umask 077
-   cat > .preview-secrets.json <<'EOF'
-   {
-     "FOLIO_API_TOKEN": "<staging-folio-api-token>",
-     "ADD_TOKEN": "<staging-add-token>",
-     "LIST_TOKEN": "<staging-list-token>"
-   }
-   EOF
-   npx wrangler@4.158.0 preview --env production --worker-name folio \
-     --name staging --secrets-file .preview-secrets.json
-   rm -f .preview-secrets.json
-   ```
-
-   Later Preview deployments inherit the existing secrets; omit the file.
-   Rotate Preview secrets with
-   `npx wrangler@4.158.0 preview secret put <NAME> --env production --worker-name folio --name staging`.
-   Rotation creates a new deployment and invalidates old bookmarks. Never
-   commit any token or print it in worker logs.
+   Never commit any token or print it in worker logs.
 
 3. Build and deploy with `worker-build --release` and
-   `npx wrangler@4.158.0 preview --env production --worker-name folio --name staging`
-   for staging or `npx wrangler@4.158.0 deploy --env production` for
-   production.
+   `npx wrangler@4.158.0 deploy --env production` for production.
 
 4. Open `https://<worker-host>/health`. It returns `ok` and stays open.
    Reading-list routes answer HTML `500` when their tokens or KV binding are
@@ -175,40 +146,27 @@ available at `https://staging-folio.<subdomain>.workers.dev` with automatic
 `.github/workflows/deploy.yml` runs **only on pushes to main** — never from
 PRs — so Cloudflare credentials are never exposed to PR CI (`ci.yml` has no
 tokens either). The `test` and `worker` jobs must pass the root and Worker
-checks before **Staging** starts; **Production** requires **Staging** to pass.
-The production deploy shell fails on errors and missing output URLs.
+checks before **Production** starts. The production deploy shell fails on
+errors and missing output URLs.
 
-- **Staging** (`environment: staging`, no approval, `needs: [test, worker]`):
-  preflights Cloudflare
-  credentials, checks namespace placeholders, builds the wasm bundle with
-  pinned `worker-build` 0.1.14 + `wasm-bindgen` 0.2.130, deploys the
-  **Worker Preview** with
-  `wrangler preview --env production --worker-name folio --name staging --json`,
-  reads the URL from `.preview.urls[0]` with `jq -e`, then smokes the
-  Preview URL: `GET /health` = 200 `ok`, `X-Robots-Tag: noindex` present,
-  invalid list and read capability tokens = 403, `format=pdf` on `/` = 400,
-  `POST /pdf` without a bearer = 401, and an EPUB generate of a fixed public
-  URL (200 or 422).
 - **Production** (`environment: production`, required reviewer approval,
-  `needs: staging`): preflights credentials, builds, deploys with
-  `wrangler deploy --env production` (Worker `folio`), then runs health and
-  negative-authentication smokes.
+  `needs: [test, worker]`): preflights credentials, checks namespace
+  placeholders, builds the wasm bundle with pinned `worker-build` 0.1.14 +
+  `wasm-bindgen` 0.2.130, deploys with `wrangler deploy --env production`
+  (Worker `folio`), reads the URL from the wrangler output, then runs health
+  and negative-authentication smokes.
 
-Staging and Production each use a target-wide concurrency group with
-`cancel-in-progress: false`, so a newer push does not cancel a running deploy
-or run concurrently with it. Credentials are checked before building and are
-never printed.
+Production uses a target-wide concurrency group with `cancel-in-progress:
+false`, so a newer push does not cancel a running deploy or run concurrently
+with it. Credentials are checked before building and are never printed.
 
-Secrets are environment-scoped and **not shared across envs**: set
-`STAGING_CLOUDFLARE_API_TOKEN` + `STAGING_CLOUDFLARE_ACCOUNT_ID` on the
-`staging` GitHub environment and `PRODUCTION_CLOUDFLARE_API_TOKEN` +
-`PRODUCTION_CLOUDFLARE_ACCOUNT_ID` on `production`. `wrangler` is pinned to
-4.158.0 in the workflow, and the GitHub Actions are SHA-pinned like in
-`ci.yml`.
+Secrets are environment-scoped: set `PRODUCTION_CLOUDFLARE_API_TOKEN` +
+`PRODUCTION_CLOUDFLARE_ACCOUNT_ID` on the `production` GitHub environment.
+`wrangler` is pinned to 4.158.0 in the workflow, and the GitHub Actions are
+SHA-pinned like in `ci.yml`.
 
 `FOLIO_API_TOKEN`, `ADD_TOKEN`, and `LIST_TOKEN` stay only in Cloudflare.
-They are **not** in GitHub secrets. The first Preview receives them through
-the local JSON file described above; later deployments inherit them.
+They are **not** in GitHub secrets.
 
 ### Bookmark the capability URLs
 
@@ -226,14 +184,12 @@ removes its older duplicates; the 30-day TTL removes remaining keys.
 
 ### Rollback and rate limiting
 
-Redeploy the prior worker version to roll back production. For the **staging**
-**Worker Preview**, run `wrangler preview` with the prior build; Preview
-history is capped at 100 deployments and the oldest is deleted beyond that.
-The reading-list data stays in KV and is not deleted by a code rollback; KV
-data is independent of code rollback. `GENERATE_LIMIT` covers `/`, `/pdf`,
-`/add`, `/read`, and `/delete` at 10 requests per 60 seconds per client IP.
-`/list` and `/health` are not rate limited; keep the list URL private and add
-a Cloudflare rule for it if the deployment needs one.
+Redeploy the prior worker version to roll back production. The reading-list
+data stays in KV and is not deleted by a code rollback; KV data is
+independent of code rollback. `GENERATE_LIMIT` covers `/`, `/pdf`, `/add`,
+`/read`, and `/delete` at 10 requests per 60 seconds per client IP. `/list`
+and `/health` are not rate limited; keep the list URL private and add a
+Cloudflare rule for it if the deployment needs one.
 
 ## Notes
 

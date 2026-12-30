@@ -38,26 +38,9 @@ scheme).
 
 ## Production Worker
 
-The persistent Cloudflare Worker that serves production traffic and parents
-any **Worker Previews**.
+The persistent Cloudflare Worker that serves production traffic.
 
 _Avoid_: production environment (ambiguous between Cloudflare and GitHub).
-
-## Worker Preview
-
-A named non-production deployment under an existing Cloudflare **production
-Worker**, with its own URL, secrets, and bindings. It is not a separate
-persistent Worker or a Version URL.
-
-_Avoid_: preview worker, version URL, Pages preview.
-
-## Staging
-
-The non-production surface used to validate a release before production. In
-folio, **staging** is a dedicated **Worker Preview**, not a separate
-persistent Worker.
-
-_Avoid_: staging Worker (implies a separate persistent Worker).
 
 ## KEPUB
 

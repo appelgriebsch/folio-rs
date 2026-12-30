@@ -1,7 +1,6 @@
 # Top level is intentionally inert: an accidental `wrangler deploy` without
 # `--env` targets `folio-inert`, not the production Worker. Local development
-# uses `wrangler.local.toml`. Production lives in `[env.production]`; the
-# dedicated staging Worker Preview lives in `[env.production.previews]`.
+# uses `wrangler.local.toml`. Production lives in `[env.production]`.
 name = "folio-inert"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-09-01"
@@ -10,7 +9,6 @@ compatibility_flags = ["nodejs_compat"]
 [env.production]
 name = "folio"
 workers_dev = true
-preview_urls = true
 
 # PDF output is rendered from the composed article by a headless browser.
 # Requires the Browser Rendering product on the account.
@@ -27,19 +25,3 @@ simple = { limit = 10, period = 60 }
 [[env.production.kv_namespaces]]
 binding = "LIST"
 id = "REPLACE_WITH_PRODUCTION_LIST_NAMESPACE_ID"
-
-# The dedicated staging Worker Preview. Previews do not inherit production
-# settings, so every required binding is repeated here with staging-scoped
-# resources. Deploy with:
-#   wrangler preview --env production --worker-name folio --name staging
-[env.production.previews.browser]
-binding = "BROWSER"
-
-[[env.production.previews.ratelimits]]
-name = "GENERATE_LIMIT"
-namespace_id = "1002"
-simple = { limit = 10, period = 60 }
-
-[[env.production.previews.kv_namespaces]]
-binding = "LIST"
-id = "REPLACE_WITH_STAGING_LIST_NAMESPACE_ID"
