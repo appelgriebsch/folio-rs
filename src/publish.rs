@@ -404,7 +404,10 @@ fn strip_generated_dc_date(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
         let mut file = archive
             .by_index(index)
             .map_err(|err| Error::Write(err.to_string()))?;
-        let name = file.name().to_string();
+        let name = file
+            .name()
+            .map_err(|err| Error::Write(err.to_string()))?
+            .into_owned();
         let method = if name == "mimetype" {
             CompressionMethod::Stored
         } else {
