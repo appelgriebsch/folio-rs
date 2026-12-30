@@ -1,6 +1,6 @@
 # 0004. Use one production Worker with a dedicated staging Worker Preview
 
-- **Status**: Accepted
+- **Status**: Superseded by [ADR 0005](0005-direct-production-releases.md)
 - **Date**: 2026-12-30
 - **Deciders**: the repository owner, with the solution-engineer planning session
 - **Supersedes**: none
