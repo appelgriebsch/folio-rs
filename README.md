@@ -71,6 +71,13 @@ EPUB is rendered in-process; PDF is rendered from the composed article through
 the account's Browser Rendering binding. See [worker/README.md](worker/README.md)
 for the API and deploy steps.
 
+### Kobo reading list
+
+The worker also offers a token-protected reading list. Save articles from a
+phone through the add URL, then open the list URL on a stock Kobo browser to
+download EPUB or KEPUB files. See [worker/README.md](worker/README.md) for
+provisioning, bookmarks, retention, and rollback.
+
 ## License
 
 MIT.
