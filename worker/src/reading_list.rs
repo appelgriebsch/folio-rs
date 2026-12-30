@@ -56,10 +56,18 @@ pub struct HtmlPage {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedArticle {
+    pub bytes: Vec<u8>,
+    pub file_name: String,
+    pub title: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadingListResponse {
     Html(HtmlPage),
     Redirect { status: u16, location: String },
+    Epub(RenderedArticle),
 }
 
 #[worker::async_trait::async_trait(?Send)]
@@ -73,6 +81,11 @@ pub trait ReadingListStore {
         ttl_secs: u64,
     ) -> Result<(), String>;
     async fn delete(&self, id: &str) -> Result<(), String>;
+}
+
+#[worker::async_trait::async_trait(?Send)]
+pub trait ArticleRenderer {
+    async fn render(&self, url: &str) -> Result<RenderedArticle, String>;
 }
 
 pub const ENTRY_TTL_SECS: u64 = 30 * 24 * 60 * 60;
@@ -92,6 +105,16 @@ pub fn display_title(raw_url: &str, title: Option<&str>) -> Result<String, folio
         Ok(host.to_string())
     } else {
         Ok(format!("{host}{path}"))
+    }
+}
+
+pub fn epub_file_name(file_name: &str, kepub: bool) -> String {
+    if !kepub {
+        return file_name.to_string();
+    }
+    match file_name.strip_suffix(".epub") {
+        Some(stem) => format!("{stem}.kepub.epub"),
+        None => format!("{file_name}.kepub.epub"),
     }
 }
 
@@ -302,6 +325,85 @@ pub async fn handle_delete<S: ReadingListStore + ?Sized>(
     }
 }
 
+pub async fn handle_read<S: ReadingListStore + ?Sized, R: ArticleRenderer + ?Sized>(
+    store: &S,
+    renderer: &R,
+    tokens: &Tokens,
+    token: Option<&str>,
+    id: Option<&str>,
+    kepub: Option<&str>,
+) -> ReadingListResponse {
+    if !token.is_some_and(|token| constant_time_eq(token, &tokens.list)) {
+        return forbidden();
+    }
+    let id = match id.filter(|id| !id.is_empty()) {
+        Some(id) => id,
+        None => {
+            return list_error(
+                400,
+                "Could not read article",
+                "The entry id is missing.",
+                tokens,
+            )
+        }
+    };
+    let kepub = match kepub {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(_) => {
+            return list_error(
+                400,
+                "Could not read article",
+                "The kepub flag must be 0 or 1.",
+                tokens,
+            )
+        }
+    };
+    let stored = match store.get(id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return list_error(
+                410,
+                "Entry expired",
+                "This entry has expired. Save it again from your phone.",
+                tokens,
+            )
+        }
+        Err(_) => {
+            return list_error(
+                502,
+                "Could not read article",
+                "The reading list could not be loaded. Try again.",
+                tokens,
+            )
+        }
+    };
+    let url = match service::require_public_http_url(&stored.entry.url) {
+        Ok(url) => url.to_string(),
+        Err(_) => {
+            return list_error(
+                400,
+                "Could not read article",
+                "The saved article URL is not valid. Save it again from your phone.",
+                tokens,
+            )
+        }
+    };
+    let mut rendered = match renderer.render(&url).await {
+        Ok(rendered) => rendered,
+        Err(_) => {
+            return list_error(
+                502,
+                "Could not read article",
+                "The article could not be fetched. Save it again from your phone and try again.",
+                tokens,
+            )
+        }
+    };
+    rendered.file_name = epub_file_name(&rendered.file_name, kepub);
+    ReadingListResponse::Epub(rendered)
+}
+
 fn sort_entries(entries: &mut [StoredEntry]) {
     entries.sort_by(|left, right| {
         right
@@ -434,9 +536,10 @@ fn error_page(
 #[cfg(test)]
 mod tests {
     use super::{
-        bad_request, constant_time_eq, display_title, escape_html, handle_add, handle_add_form,
-        handle_delete, handle_list, AddForm, ReadingListEntry, ReadingListResponse,
-        ReadingListStore, StoredEntry, Tokens, ENTRY_TTL_SECS,
+        bad_request, constant_time_eq, display_title, epub_file_name, escape_html, handle_add,
+        handle_add_form, handle_delete, handle_list, handle_read, AddForm, ArticleRenderer,
+        ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle, StoredEntry,
+        Tokens, ENTRY_TTL_SECS,
     };
     use std::collections::HashMap;
     use std::future::Future;
@@ -528,6 +631,46 @@ mod tests {
         }
     }
 
+    struct MemoryRenderer {
+        fail: bool,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl MemoryRenderer {
+        fn success() -> Self {
+            Self {
+                fail: false,
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failure() -> Self {
+            Self {
+                fail: true,
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    #[worker::async_trait::async_trait(?Send)]
+    impl ArticleRenderer for MemoryRenderer {
+        async fn render(&self, url: &str) -> Result<RenderedArticle, String> {
+            self.requests.lock().unwrap().push(url.to_string());
+            if self.fail {
+                return Err("render failed".to_string());
+            }
+            Ok(RenderedArticle {
+                bytes: vec![1, 2, 3],
+                file_name: "article-title.epub".to_string(),
+                title: "Article title".to_string(),
+            })
+        }
+    }
+
     fn tokens() -> Tokens {
         Tokens::new("add-secret".to_string(), "list-secret".to_string()).unwrap()
     }
@@ -562,6 +705,13 @@ mod tests {
         match response {
             ReadingListResponse::Redirect { status, location } => (status, location),
             _ => panic!("expected a redirect response"),
+        }
+    }
+
+    fn epub(response: ReadingListResponse) -> RenderedArticle {
+        match response {
+            ReadingListResponse::Epub(rendered) => rendered,
+            _ => panic!("expected an EPUB response"),
         }
     }
 
@@ -929,5 +1079,159 @@ mod tests {
         assert_eq!(page.status, 400);
         assert_eq!(store.call_count(), 0);
         assert!(page.body.contains("Back to list"));
+    }
+
+    #[test]
+    fn kepub_file_name_selection_preserves_the_epub_stem() {
+        assert_eq!(epub_file_name("story.epub", false), "story.epub");
+        assert_eq!(epub_file_name("story.epub", true), "story.kepub.epub");
+    }
+
+    #[test]
+    fn read_returns_410_for_a_missing_or_expired_entry() {
+        let store = MemoryStore::default();
+        let renderer = MemoryRenderer::success();
+        let page = html(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("list-secret"),
+            Some("missing-id"),
+            Some("0"),
+        )));
+        assert_eq!(page.status, 410);
+        assert!(page
+            .body
+            .contains("This entry has expired. Save it again from your phone."));
+        assert!(page.body.contains("Back to list"));
+        assert_eq!(renderer.request_count(), 0);
+    }
+
+    #[test]
+    fn read_returns_a_kepub_download_through_the_renderer() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "entry-id",
+            "https://example.com/story",
+            "Story",
+            "2026-01-01T00:00:00Z",
+        ));
+        let renderer = MemoryRenderer::success();
+        let rendered = epub(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("list-secret"),
+            Some("entry-id"),
+            Some("1"),
+        )));
+        assert_eq!(rendered.file_name, "article-title.kepub.epub");
+        assert_eq!(rendered.bytes, vec![1, 2, 3]);
+        assert_eq!(rendered.title, "Article title");
+        assert_eq!(
+            renderer.requests.lock().unwrap().as_slice(),
+            ["https://example.com/story"]
+        );
+    }
+
+    #[test]
+    fn read_revalidates_the_stored_url_before_rendering() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "entry-id",
+            "http://127.0.0.1/private",
+            "Private",
+            "2026-01-01T00:00:00Z",
+        ));
+        let renderer = MemoryRenderer::success();
+        let page = html(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("list-secret"),
+            Some("entry-id"),
+            Some("0"),
+        )));
+        assert_eq!(page.status, 400);
+        assert!(page.body.contains("Save it again"));
+        assert_eq!(renderer.request_count(), 0);
+    }
+
+    #[test]
+    fn read_rejects_a_bad_token_before_using_the_store_or_renderer() {
+        let store = MemoryStore::default();
+        let renderer = MemoryRenderer::success();
+        let page = html(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("wrong"),
+            Some("entry-id"),
+            Some("1"),
+        )));
+        assert_eq!(page.status, 403);
+        assert_eq!(store.call_count(), 0);
+        assert_eq!(renderer.request_count(), 0);
+        assert!(!page.body.contains("add-secret"));
+        assert!(!page.body.contains("list-secret"));
+    }
+
+    #[test]
+    fn read_rejects_an_invalid_kepub_flag_before_using_the_store() {
+        let store = MemoryStore::default();
+        let renderer = MemoryRenderer::success();
+        let page = html(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("list-secret"),
+            Some("entry-id"),
+            Some("yes"),
+        )));
+        assert_eq!(page.status, 400);
+        assert_eq!(store.call_count(), 0);
+        assert_eq!(renderer.request_count(), 0);
+    }
+
+    #[test]
+    fn read_requires_an_entry_id() {
+        let store = MemoryStore::default();
+        let renderer = MemoryRenderer::success();
+        let page = html(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("list-secret"),
+            None,
+            Some("0"),
+        )));
+        assert_eq!(page.status, 400);
+        assert_eq!(store.call_count(), 0);
+        assert_eq!(renderer.request_count(), 0);
+    }
+
+    #[test]
+    fn read_maps_render_failures_to_a_recoverable_502() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "entry-id",
+            "https://example.com/story",
+            "Story",
+            "2026-01-01T00:00:00Z",
+        ));
+        let renderer = MemoryRenderer::failure();
+        let page = html(block_on(handle_read(
+            &store,
+            &renderer,
+            &tokens(),
+            Some("list-secret"),
+            Some("entry-id"),
+            Some("0"),
+        )));
+        assert_eq!(page.status, 502);
+        assert!(page.body.contains("The article could not be fetched."));
+        assert!(page.body.contains("Save it again"));
+        assert!(page.body.contains("Back to list"));
+        assert_eq!(renderer.request_count(), 1);
     }
 }

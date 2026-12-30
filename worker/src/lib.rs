@@ -136,6 +136,26 @@ impl reading_list::ReadingListStore for KvStore {
     }
 }
 
+struct FolioRenderer;
+
+#[worker::async_trait::async_trait(?Send)]
+impl reading_list::ArticleRenderer for FolioRenderer {
+    async fn render(&self, url: &str) -> std::result::Result<reading_list::RenderedArticle, String> {
+        let rendered = service::render(RenderRequest {
+            url: url.to_string(),
+            format: Format::Epub,
+            verbose: false,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(reading_list::RenderedArticle {
+            bytes: rendered.bytes,
+            file_name: rendered.file_name,
+            title: rendered.title,
+        })
+    }
+}
+
 #[event(fetch)]
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let config = match AppConfig::from_env(&env) {
@@ -150,6 +170,7 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .post_async("/add", add_route)
         .get_async("/list", list_route)
         .get_async("/delete", delete_route)
+        .get_async("/read", read_route)
         .run(req, env)
         .await
 }
@@ -214,6 +235,22 @@ async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Resp
     reading_list_response(response)
 }
 
+async fn read_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let renderer = FolioRenderer;
+    let response = reading_list::handle_read(
+        &ctx.data.list,
+        &renderer,
+        &ctx.data.tokens,
+        query.get("token").map(String::as_str),
+        query.get("id").map(String::as_str),
+        query.get("kepub").map(String::as_str),
+    )
+    .await;
+    reading_list_response(response)
+}
+
 fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<Response> {
     match response {
         reading_list::ReadingListResponse::Html(page) => {
@@ -228,6 +265,12 @@ fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<
             response.headers_mut().set("Location", &location)?;
             Ok(response)
         }
+        reading_list::ReadingListResponse::Epub(rendered) => file_response(
+            &rendered.bytes,
+            &rendered.file_name,
+            Format::Epub,
+            &rendered.title,
+        ),
     }
 }
 
