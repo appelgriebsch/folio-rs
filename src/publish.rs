@@ -66,9 +66,13 @@ pub async fn publish(opts: Options) -> Result<std::path::PathBuf, Error> {
         Some(path) => path,
         None => output::path_from_title(&title, &opts)?,
     };
-    let temp = TempFile::new(&output)?;
-    std::fs::write(temp.path(), &bytes).map_err(|err| Error::Write(err.to_string()))?;
-    temp.persist(&output)?;
+    let mut temp = TempFile::new(&output)?;
+    temp.write_all(&bytes)?;
+    if opts.force {
+        temp.persist_with_force(&output)?;
+    } else {
+        temp.persist(&output)?;
+    }
     Ok(output)
 }
 

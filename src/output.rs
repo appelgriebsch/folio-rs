@@ -1,4 +1,5 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -141,34 +142,74 @@ fn parent_dir(path: &Path) -> Option<&Path> {
 
 pub struct TempFile {
     path: PathBuf,
+    file: Option<File>,
     keep: bool,
 }
 
 impl TempFile {
     pub fn new(final_path: &Path) -> Result<Self, Error> {
         let name = final_path.file_name().unwrap_or_default().to_string_lossy();
-        let mut path = final_path.to_path_buf();
-        path.set_file_name(format!(".{name}.{}.folio-tmp", std::process::id()));
-        if let Ok(mut guard) = TEMP_PATH.lock() {
-            *guard = Some(path.clone());
+        for _ in 0..10 {
+            let mut random = [0_u8; 16];
+            getrandom::fill(&mut random).map_err(|err| Error::Write(err.to_string()))?;
+            let suffix = random
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join("");
+            let mut path = final_path.to_path_buf();
+            path.set_file_name(format!(
+                ".{name}.{}.{suffix}.folio-tmp",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    if let Ok(mut guard) = TEMP_PATH.lock() {
+                        *guard = Some(path.clone());
+                    }
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        keep: false,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(Error::Write(err.to_string())),
+            }
         }
-        Ok(Self { path, keep: false })
+        Err(Error::Write(
+            "could not create a unique temporary file".to_string(),
+        ))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| Error::Write("temporary file is closed".to_string()))?;
+        file.write_all(bytes)
+            .map_err(|err| Error::Write(err.to_string()))
     }
 
     pub fn persist(mut self, final_path: &Path) -> Result<(), Error> {
-        if let Ok(file) = File::open(&self.path) {
-            let _ = file.sync_all();
-        }
+        self.sync()?;
+        drop(self.file.take());
+        fs::hard_link(&self.path, final_path).map_err(|err| Error::Write(err.to_string()))?;
+        Ok(())
+    }
+
+    pub fn persist_with_force(mut self, final_path: &Path) -> Result<(), Error> {
+        self.sync()?;
+        drop(self.file.take());
         replace_file(&self.path, final_path).map_err(|err| Error::Write(err.to_string()))?;
         self.keep = true;
-        if let Ok(mut guard) = TEMP_PATH.lock()
-            && guard.as_ref() == Some(&self.path)
-        {
-            *guard = None;
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), Error> {
+        if let Some(file) = &self.file {
+            file.sync_all()
+                .map_err(|err| Error::Write(err.to_string()))?;
         }
         Ok(())
     }
@@ -257,5 +298,47 @@ mod tests {
             err.to_string(),
             "format pdf does not match output path story.epub"
         );
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("folio-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn temp_file_is_created_before_it_is_written() {
+        let root = test_dir("temp-create");
+        let temp = TempFile::new(&root.join("story.epub")).unwrap();
+        assert!(temp.path.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persist_without_force_preserves_a_concurrently_created_file() {
+        let root = test_dir("no-replace");
+        let final_path = root.join("story.epub");
+        let temp = TempFile::new(&final_path).unwrap();
+        fs::write(&temp.path, b"new").unwrap();
+        fs::write(&final_path, b"original").unwrap();
+        assert!(temp.persist(&final_path).is_err());
+        assert_eq!(fs::read(&final_path).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_does_not_follow_a_planted_symlink() {
+        let root = test_dir("temp-symlink");
+        let final_path = root.join("story.epub");
+        let planted = root.join(format!(".story.epub.{}.folio-tmp", std::process::id()));
+        let victim = root.join("victim");
+        fs::write(&victim, b"original").unwrap();
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let temp = TempFile::new(&final_path).unwrap();
+        fs::write(&temp.path, b"new").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
     }
 }
