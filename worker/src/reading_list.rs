@@ -1,5 +1,6 @@
 use folio_rs::service;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub struct Tokens {
     pub add: String,
@@ -68,6 +69,12 @@ pub enum ReadingListResponse {
     Html(HtmlPage),
     Redirect { status: u16, location: String },
     Epub(RenderedArticle),
+}
+
+impl ReadingListResponse {
+    pub fn cache_control(&self) -> &'static str {
+        "no-store"
+    }
 }
 
 #[worker::async_trait::async_trait(?Send)]
@@ -245,7 +252,7 @@ pub async fn handle_list<S: ReadingListStore + ?Sized>(
             )
         }
     };
-    sort_entries(&mut entries);
+    prepare_list_entries(&mut entries);
     if entries.is_empty() {
         return html(html_page(
             200,
@@ -405,6 +412,13 @@ fn sort_entries(entries: &mut [StoredEntry]) {
             .cmp(&left.entry.saved_at)
             .then_with(|| left.id.cmp(&right.id))
     });
+}
+
+fn prepare_list_entries(entries: &mut Vec<StoredEntry>) {
+    sort_entries(entries);
+    let mut urls = HashSet::new();
+    entries.retain(|stored| urls.insert(stored.entry.url.clone()));
+    entries.truncate(ENTRY_CAP);
 }
 
 fn capability_url(path: &str, token: &str, id: Option<&str>, kepub: Option<bool>) -> String {
@@ -1212,5 +1226,56 @@ mod tests {
         assert!(page.body.contains("Save it again"));
         assert!(page.body.contains("Back to list"));
         assert_eq!(renderer.request_count(), 1);
+    }
+
+    #[test]
+    fn list_deduplicates_and_caps_store_results() {
+        let store = MemoryStore::default();
+        for index in 0..51 {
+            store.seed(stored(
+                &format!("id-{index}"),
+                &format!("https://example.com/{index}"),
+                &format!("Story {index}"),
+                &format!("2026-01-01T00:00:{index:02}Z"),
+            ));
+        }
+        store.seed(stored(
+            "duplicate-new",
+            "https://example.com/10",
+            "Newest duplicate",
+            "2026-02-01T00:00:00Z",
+        ));
+        let page = html(block_on(handle_list(
+            &store,
+            &tokens(),
+            Some("list-secret"),
+        )));
+        assert_eq!(page.status, 200);
+        assert_eq!(page.body.matches("<li>").count(), 50);
+        assert!(page.body.contains("id=duplicate-new"));
+        assert!(!page.body.contains("id=id-10"));
+        assert!(!page.body.contains("id=id-0"));
+    }
+
+    #[test]
+    fn every_reading_list_response_prohibits_caching() {
+        let responses = [
+            ReadingListResponse::Html(super::HtmlPage {
+                status: 200,
+                body: String::new(),
+            }),
+            ReadingListResponse::Redirect {
+                status: 303,
+                location: "/list".to_string(),
+            },
+            ReadingListResponse::Epub(RenderedArticle {
+                bytes: Vec::new(),
+                file_name: String::new(),
+                title: String::new(),
+            }),
+        ];
+        for response in responses {
+            assert_eq!(response.cache_control(), "no-store");
+        }
     }
 }

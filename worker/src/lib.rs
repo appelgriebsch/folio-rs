@@ -253,25 +253,32 @@ async fn read_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Respon
 }
 
 fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<Response> {
+    let cache_control = response.cache_control();
     match response {
         reading_list::ReadingListResponse::Html(page) => {
             let mut response = Response::from_html(&page.body)?.with_status(page.status);
             response
                 .headers_mut()
                 .set("Content-Security-Policy", CONTENT_SECURITY_POLICY)?;
+            response.headers_mut().set("Cache-Control", cache_control)?;
             Ok(response)
         }
         reading_list::ReadingListResponse::Redirect { status, location } => {
             let mut response = Response::empty()?.with_status(status);
             response.headers_mut().set("Location", &location)?;
+            response.headers_mut().set("Cache-Control", cache_control)?;
             Ok(response)
         }
-        reading_list::ReadingListResponse::Epub(rendered) => file_response(
-            &rendered.bytes,
-            &rendered.file_name,
-            Format::Epub,
-            &rendered.title,
-        ),
+        reading_list::ReadingListResponse::Epub(rendered) => {
+            let mut response = file_response(
+                &rendered.bytes,
+                &rendered.file_name,
+                Format::Epub,
+                &rendered.title,
+            )?;
+            response.headers_mut().set("Cache-Control", cache_control)?;
+            Ok(response)
+        }
     }
 }
 

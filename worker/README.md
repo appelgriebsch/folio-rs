@@ -30,6 +30,7 @@ GET  /delete?token=<list token>&id=<key>
   page, `502` fetch or render failure, `501` PDF requested without the Browser
   Rendering binding, `500` anything else. Reading-list errors are small HTML
   pages.
+- Every reading-list response sends `Cache-Control: no-store`.
 - `/add` saves a public HTTP(S) article URL without fetching it. An empty
   title becomes the host and path. Saving the same URL again replaces its
   title and save time.
@@ -60,7 +61,7 @@ so the headless browser makes no network requests of its own.
 
    ```sh
    cd worker
-   npx wrangler kv namespace create LIST
+   npx wrangler@4.177.0 kv namespace create LIST
    ```
 
 2. Generate two independent random 32-byte base64url values. For example,
@@ -73,8 +74,8 @@ so the headless browser makes no network requests of its own.
    Set each value with the matching command. The prompt hides the value:
 
    ```sh
-   npx wrangler secret put ADD_TOKEN
-   npx wrangler secret put LIST_TOKEN
+   npx wrangler@4.177.0 secret put ADD_TOKEN
+   npx wrangler@4.177.0 secret put LIST_TOKEN
    ```
 
    Never commit either token or print it in worker logs.
@@ -84,13 +85,13 @@ so the headless browser makes no network requests of its own.
    ```sh
    cargo install worker-build   # or: npm install -g worker-build
    worker-build --release       # writes build/worker/shim.js + the wasm bundle
-   npx wrangler deploy          # uses wrangler.toml
+   npx wrangler@4.177.0 deploy          # uses wrangler.toml
    ```
 
 4. Open `https://<worker-host>/health`. It returns `ok`. Startup rejects
    requests with `500` when either secret or the `LIST` binding is missing.
 
-Develop locally with `npx wrangler dev` after configuring the same binding
+Develop locally with `npx wrangler@4.177.0 dev` after configuring the same binding
 and secrets for the local environment.
 
 ### Bookmark the capability URLs
@@ -103,6 +104,9 @@ and secrets for the local environment.
 Keep both URLs private. Bookmarks, history, and browser sync can disclose
 them. Rotating a secret invalidates the old bookmarks. KV list reads are
 eventually consistent, so a new entry can take a moment to appear.
+Concurrent saves can temporarily leave duplicate or extra keys in KV. The
+list URL still shows at most 50 unique entries. Saving the same URL again
+removes its older duplicates; the 30-day TTL removes remaining keys.
 
 ### Rollback and rate limiting
 
