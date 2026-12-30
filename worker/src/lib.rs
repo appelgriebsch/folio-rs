@@ -413,20 +413,19 @@ async fn read_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Respon
 }
 
 fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<Response> {
-    let cache_control = response.cache_control();
     match response {
         reading_list::ReadingListResponse::Html(page) => {
             let mut response = Response::from_html(&page.body)?.with_status(page.status);
             response
                 .headers_mut()
                 .set("Content-Security-Policy", CONTENT_SECURITY_POLICY)?;
-            response.headers_mut().set("Cache-Control", cache_control)?;
+            response.headers_mut().set("Cache-Control", NO_STORE)?;
             Ok(response)
         }
         reading_list::ReadingListResponse::Redirect { status, location } => {
             let mut response = Response::empty()?.with_status(status);
             response.headers_mut().set("Location", &location)?;
-            response.headers_mut().set("Cache-Control", cache_control)?;
+            response.headers_mut().set("Cache-Control", NO_STORE)?;
             Ok(response)
         }
         reading_list::ReadingListResponse::Epub(rendered) => {
@@ -436,7 +435,7 @@ fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<
                 Format::Epub,
                 &rendered.title,
             )?;
-            response.headers_mut().set("Cache-Control", cache_control)?;
+            response.headers_mut().set("Cache-Control", NO_STORE)?;
             Ok(response)
         }
     }
@@ -482,18 +481,18 @@ fn bearer_matches(auth: Option<&str>, secret: &str) -> bool {
 }
 
 /// Byte-wise equality without early exit, so the comparison time does not
-/// depend on where the token first differs.
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
+/// depend on where the token first differs. Accumulates the length difference
+/// and iterates over the expected length, reading missing provided bytes as
+/// zero.
+pub(crate) fn constant_time_eq(provided: &str, expected: &str) -> bool {
+    let provided = provided.as_bytes();
+    let expected = expected.as_bytes();
+    let mut difference = provided.len() ^ expected.len();
+    for (index, expected_byte) in expected.iter().enumerate() {
+        let provided_byte = provided.get(index).copied().unwrap_or(0);
+        difference |= usize::from(provided_byte ^ expected_byte);
     }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    difference == 0
 }
 
 fn rate_limit_key(req: &Request) -> String {
@@ -715,6 +714,8 @@ const MAX_RENDER_HTML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const TOKEN_SECRET: &str = "FOLIO_API_TOKEN";
 const RATE_LIMIT_BINDING: &str = "GENERATE_LIMIT";
+/// Shared cache policy for every reading-list response.
+pub(crate) const NO_STORE: &str = "no-store";
 
 /// Race a Browser Rendering promise against a timer so a hung page cannot
 /// pin the Worker. When the runtime has no setTimeout, the promise is
@@ -778,13 +779,26 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_eq_matches_only_equal_strings() {
+    fn constant_time_eq_covers_equal_unequal_shorter_longer_and_empty() {
         use super::constant_time_eq;
-        assert!(constant_time_eq("secret", "secret"));
-        assert!(!constant_time_eq("secret", "secre"));
-        assert!(!constant_time_eq("secret", "secret2"));
-        assert!(!constant_time_eq("", "secret"));
-        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("secret", "secret"), "equal inputs");
+        assert!(!constant_time_eq("secret", "secreT"), "unequal inputs");
+        assert!(
+            !constant_time_eq("short", "much-longer-token"),
+            "provided shorter than expected"
+        );
+        assert!(
+            !constant_time_eq("much-longer-token", "short"),
+            "provided longer than expected"
+        );
+        assert!(!constant_time_eq("", "secret"), "empty provided");
+        assert!(!constant_time_eq("secret", ""), "empty expected");
+        assert!(constant_time_eq("", ""), "both empty");
+    }
+
+    #[test]
+    fn no_store_constant_is_the_shared_cache_policy() {
+        assert_eq!(super::NO_STORE, "no-store");
     }
 
     #[test]

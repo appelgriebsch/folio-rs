@@ -1,3 +1,4 @@
+use crate::constant_time_eq;
 use folio_rs::service;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -17,17 +18,6 @@ impl Tokens {
         }
         Ok(Self { add, list })
     }
-}
-
-pub fn constant_time_eq(provided: &str, expected: &str) -> bool {
-    let provided = provided.as_bytes();
-    let expected = expected.as_bytes();
-    let mut difference = provided.len() ^ expected.len();
-    for (index, expected_byte) in expected.iter().enumerate() {
-        let provided_byte = provided.get(index).copied().unwrap_or(0);
-        difference |= usize::from(provided_byte ^ expected_byte);
-    }
-    difference == 0
 }
 
 #[derive(Debug, Default)]
@@ -69,12 +59,6 @@ pub enum ReadingListResponse {
     Html(HtmlPage),
     Redirect { status: u16, location: String },
     Epub(RenderedArticle),
-}
-
-impl ReadingListResponse {
-    pub fn cache_control(&self) -> &'static str {
-        "no-store"
-    }
 }
 
 #[worker::async_trait::async_trait(?Send)]
@@ -556,10 +540,10 @@ fn error_page(
 #[cfg(test)]
 mod tests {
     use super::{
-        bad_request, constant_time_eq, display_title, epub_file_name, escape_html, handle_add,
-        handle_add_form, handle_delete, handle_list, handle_read, service_error, AddForm,
-        ArticleRenderer, ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle,
-        StoredEntry, Tokens, ENTRY_TTL_SECS,
+        bad_request, display_title, epub_file_name, escape_html, handle_add, handle_add_form,
+        handle_delete, handle_list, handle_read, service_error, AddForm, ArticleRenderer,
+        ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle, StoredEntry,
+        Tokens, ENTRY_TTL_SECS,
     };
     use std::collections::HashMap;
     use std::future::Future;
@@ -723,22 +707,6 @@ mod tests {
             ReadingListResponse::Epub(rendered) => rendered,
             _ => panic!("expected an EPUB response"),
         }
-    }
-
-    #[test]
-    fn constant_time_compare_accepts_equal_tokens() {
-        assert!(constant_time_eq("same-token", "same-token"));
-    }
-
-    #[test]
-    fn constant_time_compare_rejects_unequal_tokens() {
-        assert!(!constant_time_eq("first-token", "other-token"));
-    }
-
-    #[test]
-    fn constant_time_compare_rejects_different_lengths() {
-        assert!(!constant_time_eq("short", "much-longer-token"));
-        assert!(!constant_time_eq("much-longer-token", "short"));
     }
 
     #[test]
@@ -1278,28 +1246,6 @@ mod tests {
         assert!(page.body.contains("id=duplicate-new"));
         assert!(!page.body.contains("id=id-10"));
         assert!(!page.body.contains("id=id-0"));
-    }
-
-    #[test]
-    fn every_reading_list_response_prohibits_caching() {
-        let responses = [
-            ReadingListResponse::Html(super::HtmlPage {
-                status: 200,
-                body: String::new(),
-            }),
-            ReadingListResponse::Redirect {
-                status: 303,
-                location: "/list".to_string(),
-            },
-            ReadingListResponse::Epub(RenderedArticle {
-                bytes: Vec::new(),
-                file_name: String::new(),
-                title: String::new(),
-            }),
-        ];
-        for response in responses {
-            assert_eq!(response.cache_control(), "no-store");
-        }
     }
 
     #[test]
