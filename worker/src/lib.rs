@@ -5,16 +5,19 @@
 //! in-process; PDF is rendered from the composed article by the account's
 //! Browser Rendering binding (`BROWSER`).
 
+mod reading_list;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use folio_rs::error::Error;
 use folio_rs::service::{self, Composed, RenderRequest};
 use folio_rs::Format;
+use reading_list::Tokens;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use worker::{
-    event, Context, Env, Headers, Method, Request, Response, Result, RouteContext, Router,
+    event, Context, Env, Headers, KvStore, Method, Request, Response, Result, RouteContext, Router,
 };
 
 #[wasm_bindgen]
@@ -45,9 +48,30 @@ struct Payload {
     format: Option<String>,
 }
 
+struct AppConfig {
+    tokens: Tokens,
+    list: KvStore,
+}
+
+impl AppConfig {
+    fn from_env(env: &Env) -> Result<Self> {
+        let tokens = Tokens::new(
+            env.secret("ADD_TOKEN")?.to_string(),
+            env.secret("LIST_TOKEN")?.to_string(),
+        )
+        .map_err(|err| worker::Error::RustError(err.to_string()))?;
+        let list = env.kv("LIST")?;
+        Ok(Self { tokens, list })
+    }
+}
+
 #[event(fetch)]
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    Router::new()
+    let config = match AppConfig::from_env(&env) {
+        Ok(config) => config,
+        Err(_) => return Response::error("Worker configuration is incomplete", 500),
+    };
+    Router::with_data(config)
         .get_async("/", handle)
         .post_async("/", handle)
         .get_async("/health", |_req, _ctx| async { Response::ok("ok") })
@@ -55,7 +79,7 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .await
 }
 
-async fn handle(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+async fn handle(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
     let (source_url, format) = match req.method() {
         Method::Get => {
             let url = req.url()?;
