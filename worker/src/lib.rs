@@ -148,6 +148,8 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_async("/health", |_req, _ctx| async { Response::ok("ok") })
         .get_async("/add", add_form_route)
         .post_async("/add", add_route)
+        .get_async("/list", list_route)
+        .get_async("/delete", delete_route)
         .run(req, env)
         .await
 }
@@ -187,6 +189,31 @@ async fn add_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Res
     reading_list_response(response)
 }
 
+async fn list_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let response = reading_list::handle_list(
+        &ctx.data.list,
+        &ctx.data.tokens,
+        query.get("token").map(String::as_str),
+    )
+    .await;
+    reading_list_response(response)
+}
+
+async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let response = reading_list::handle_delete(
+        &ctx.data.list,
+        &ctx.data.tokens,
+        query.get("token").map(String::as_str),
+        query.get("id").map(String::as_str),
+    )
+    .await;
+    reading_list_response(response)
+}
+
 fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<Response> {
     match response {
         reading_list::ReadingListResponse::Html(page) => {
@@ -194,6 +221,11 @@ fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<
             response
                 .headers_mut()
                 .set("Content-Security-Policy", CONTENT_SECURITY_POLICY)?;
+            Ok(response)
+        }
+        reading_list::ReadingListResponse::Redirect { status, location } => {
+            let mut response = Response::empty()?.with_status(status);
+            response.headers_mut().set("Location", &location)?;
             Ok(response)
         }
     }

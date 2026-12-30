@@ -59,6 +59,7 @@ pub struct HtmlPage {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadingListResponse {
     Html(HtmlPage),
+    Redirect { status: u16, location: String },
 }
 
 #[worker::async_trait::async_trait(?Send)]
@@ -208,6 +209,99 @@ pub async fn handle_add<S: ReadingListStore + ?Sized>(
     html(html_page(200, "Article saved", &body))
 }
 
+pub async fn handle_list<S: ReadingListStore + ?Sized>(
+    store: &S,
+    tokens: &Tokens,
+    token: Option<&str>,
+) -> ReadingListResponse {
+    if !token.is_some_and(|token| constant_time_eq(token, &tokens.list)) {
+        return forbidden();
+    }
+    let mut entries = match store.list().await {
+        Ok(entries) => entries,
+        Err(_) => {
+            return list_error(
+                502,
+                "Could not load reading list",
+                "The reading list could not be loaded. Try again.",
+                tokens,
+            )
+        }
+    };
+    sort_entries(&mut entries);
+    if entries.is_empty() {
+        return html(html_page(
+            200,
+            "Reading list",
+            "<h1>Reading list</h1><p>No saved articles</p>",
+        ));
+    }
+    let mut items = String::new();
+    for stored in entries {
+        let title = escape_html(&stored.entry.title);
+        let host = worker::Url::parse(&stored.entry.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| "Unknown host".to_string());
+        let host = escape_html(&host);
+        let read_url = escape_html(&capability_url(
+            "/read",
+            &tokens.list,
+            Some(&stored.id),
+            Some(true),
+        ));
+        let delete_url = escape_html(&capability_url(
+            "/delete",
+            &tokens.list,
+            Some(&stored.id),
+            None,
+        ));
+        let delete_label = escape_html(&format!("Delete {}", stored.entry.title));
+        items.push_str(&format!(
+            "<li><a class=\"title\" href=\"{read_url}\">{title}</a><small>{host}</small><a class=\"delete\" href=\"{delete_url}\" aria-label=\"{delete_label}\">Delete</a></li>"
+        ));
+    }
+    html(html_page(
+        200,
+        "Reading list",
+        &format!("<h1>Reading list</h1><ul>{items}</ul>"),
+    ))
+}
+
+pub async fn handle_delete<S: ReadingListStore + ?Sized>(
+    store: &S,
+    tokens: &Tokens,
+    token: Option<&str>,
+    id: Option<&str>,
+) -> ReadingListResponse {
+    if !token.is_some_and(|token| constant_time_eq(token, &tokens.list)) {
+        return forbidden();
+    }
+    let id = match id.filter(|id| !id.is_empty()) {
+        Some(id) => id,
+        None => {
+            return list_error(
+                400,
+                "Could not delete article",
+                "The entry id is missing.",
+                tokens,
+            )
+        }
+    };
+    if store.delete(id).await.is_err() {
+        return list_error(
+            502,
+            "Could not delete article",
+            "The entry could not be deleted. Try again.",
+            tokens,
+        );
+    }
+    ReadingListResponse::Redirect {
+        status: 303,
+        location: capability_url("/list", &tokens.list, None, None),
+    }
+}
+
 fn sort_entries(entries: &mut [StoredEntry]) {
     entries.sort_by(|left, right| {
         right
@@ -284,6 +378,23 @@ fn forbidden() -> ReadingListResponse {
     ))
 }
 
+fn list_error(
+    status: u16,
+    title: &str,
+    message: &str,
+    tokens: &Tokens,
+) -> ReadingListResponse {
+    error_page(
+        status,
+        title,
+        message,
+        Some((
+            &capability_url("/list", &tokens.list, None, None),
+            "Back to list",
+        )),
+    )
+}
+
 fn add_error(status: u16, message: &str, tokens: &Tokens) -> ReadingListResponse {
     error_page(
         status,
@@ -323,8 +434,8 @@ fn error_page(
 #[cfg(test)]
 mod tests {
     use super::{
-        bad_request, constant_time_eq, display_title, handle_add, handle_add_form, AddForm,
-        ReadingListEntry, ReadingListResponse,
+        bad_request, constant_time_eq, display_title, escape_html, handle_add, handle_add_form,
+        handle_delete, handle_list, AddForm, ReadingListEntry, ReadingListResponse,
         ReadingListStore, StoredEntry, Tokens, ENTRY_TTL_SECS,
     };
     use std::collections::HashMap;
@@ -443,6 +554,14 @@ mod tests {
     fn html(response: ReadingListResponse) -> super::HtmlPage {
         match response {
             ReadingListResponse::Html(page) => page,
+            _ => panic!("expected an HTML response"),
+        }
+    }
+
+    fn redirect(response: ReadingListResponse) -> (u16, String) {
+        match response {
+            ReadingListResponse::Redirect { status, location } => (status, location),
+            _ => panic!("expected a redirect response"),
         }
     }
 
@@ -656,5 +775,159 @@ mod tests {
         assert_eq!(entries.len(), 50);
         assert!(!entries.iter().any(|entry| entry.id == "id-0"));
         assert!(entries.iter().any(|entry| entry.id == "new-id"));
+    }
+
+    #[test]
+    fn html_escaping_covers_text_and_attribute_delimiters() {
+        assert_eq!(
+            escape_html("&<>\"'"),
+            "&amp;&lt;&gt;&quot;&#39;"
+        );
+    }
+
+    #[test]
+    fn list_shows_an_empty_state() {
+        let store = MemoryStore::default();
+        let page = html(block_on(handle_list(
+            &store,
+            &tokens(),
+            Some("list-secret"),
+        )));
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("No saved articles"));
+    }
+
+    #[test]
+    fn list_sorts_newest_first_and_escapes_titles_and_links() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "old-id",
+            "https://example.com/old",
+            "Old story",
+            "2026-01-01T00:00:00Z",
+        ));
+        store.seed(stored(
+            "new-id",
+            "https://example.com/new",
+            "<script>alert(\"x\")</script> & More",
+            "2026-02-01T00:00:00Z",
+        ));
+        let page = html(block_on(handle_list(
+            &store,
+            &tokens(),
+            Some("list-secret"),
+        )));
+        assert_eq!(page.status, 200);
+        let escaped = "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; More";
+        assert!(page.body.contains(escaped));
+        assert!(!page.body.contains("<script>alert"));
+        assert!(page.body.find(escaped).unwrap() < page.body.find("Old story").unwrap());
+        assert!(page.body.contains("<ul>"));
+        assert!(page.body.contains("<li>"));
+        assert!(page.body.contains("<small>example.com</small>"));
+        assert!(page.body.contains("/read?token=list-secret&amp;id=new-id&amp;kepub=1"));
+        assert!(page.body.contains("/delete?token=list-secret&amp;id=new-id"));
+        assert!(page.body.contains(&format!("aria-label=\"Delete {escaped}\"")));
+        assert!(page.body.contains("min-height:44px"));
+        assert!(!page.body.contains("display:flex"));
+        assert!(!page.body.contains("display:grid"));
+    }
+
+    #[test]
+    fn list_rejects_a_bad_token_before_using_the_store() {
+        let store = MemoryStore::default();
+        let page = html(block_on(handle_list(&store, &tokens(), Some("wrong"))));
+        assert_eq!(page.status, 403);
+        assert_eq!(store.call_count(), 0);
+        assert!(!page.body.contains("add-secret"));
+        assert!(!page.body.contains("list-secret"));
+    }
+
+    #[test]
+    fn list_places_a_resaved_url_before_older_entries() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "original-id",
+            "https://example.com/story",
+            "Old title",
+            "2026-01-01T00:00:00Z",
+        ));
+        store.seed(stored(
+            "other-id",
+            "https://example.com/other",
+            "Other story",
+            "2026-01-15T00:00:00Z",
+        ));
+        let mut form = form("https://example.com/story");
+        form.title = Some("New title".to_string());
+        block_on(handle_add(
+            &store,
+            &tokens(),
+            form,
+            "replacement-id".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        ));
+        let page = html(block_on(handle_list(
+            &store,
+            &tokens(),
+            Some("list-secret"),
+        )));
+        assert!(page.body.find("New title").unwrap() < page.body.find("Other story").unwrap());
+    }
+
+    #[test]
+    fn delete_removes_the_entry_and_redirects_to_the_list() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "entry-id",
+            "https://example.com/story",
+            "Story",
+            "2026-01-01T00:00:00Z",
+        ));
+        let (status, location) = redirect(block_on(handle_delete(
+            &store,
+            &tokens(),
+            Some("list-secret"),
+            Some("entry-id"),
+        )));
+        assert_eq!(status, 303);
+        assert_eq!(location, "/list?token=list-secret");
+        assert!(store.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_rejects_a_bad_token_without_touching_the_entry() {
+        let store = MemoryStore::default();
+        store.seed(stored(
+            "entry-id",
+            "https://example.com/story",
+            "Story",
+            "2026-01-01T00:00:00Z",
+        ));
+        let page = html(block_on(handle_delete(
+            &store,
+            &tokens(),
+            Some("wrong"),
+            Some("entry-id"),
+        )));
+        assert_eq!(page.status, 403);
+        assert_eq!(store.call_count(), 0);
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        assert!(!page.body.contains("add-secret"));
+        assert!(!page.body.contains("list-secret"));
+    }
+
+    #[test]
+    fn delete_requires_an_entry_id() {
+        let store = MemoryStore::default();
+        let page = html(block_on(handle_delete(
+            &store,
+            &tokens(),
+            Some("list-secret"),
+            None,
+        )));
+        assert_eq!(page.status, 400);
+        assert_eq!(store.call_count(), 0);
+        assert!(page.body.contains("Back to list"));
     }
 }
