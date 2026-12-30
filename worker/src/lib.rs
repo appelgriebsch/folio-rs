@@ -65,6 +65,77 @@ impl AppConfig {
     }
 }
 
+#[worker::async_trait::async_trait(?Send)]
+impl reading_list::ReadingListStore for KvStore {
+    async fn list(&self) -> std::result::Result<Vec<reading_list::StoredEntry>, String> {
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut options = KvStore::list(self).limit(1000);
+            if let Some(cursor) = cursor.take() {
+                options = options.cursor(cursor);
+            }
+            let page = options.execute().await.map_err(kv_error)?;
+            for key in page.keys {
+                let value = KvStore::get(self, &key.name)
+                    .text()
+                    .await
+                    .map_err(kv_error)?;
+                if let Some(value) = value {
+                    let entry = serde_json::from_str(&value).map_err(|err| err.to_string())?;
+                    entries.push(reading_list::StoredEntry {
+                        id: key.name,
+                        entry,
+                    });
+                }
+            }
+            if page.list_complete {
+                break;
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                return Err("KV list page did not include a cursor".to_string());
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn get(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<reading_list::StoredEntry>, String> {
+        let value = KvStore::get(self, id).text().await.map_err(kv_error)?;
+        value
+            .map(|value| {
+                let entry = serde_json::from_str(&value).map_err(|err| err.to_string())?;
+                Ok(reading_list::StoredEntry {
+                    id: id.to_string(),
+                    entry,
+                })
+            })
+            .transpose()
+    }
+
+    async fn put(
+        &self,
+        id: &str,
+        entry: &reading_list::ReadingListEntry,
+        ttl_secs: u64,
+    ) -> std::result::Result<(), String> {
+        let value = serde_json::to_string(entry).map_err(|err| err.to_string())?;
+        KvStore::put(self, id, value)
+            .map_err(kv_error)?
+            .expiration_ttl(ttl_secs)
+            .execute()
+            .await
+            .map_err(kv_error)
+    }
+
+    async fn delete(&self, id: &str) -> std::result::Result<(), String> {
+        KvStore::delete(self, id).await.map_err(kv_error)
+    }
+}
+
 #[event(fetch)]
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let config = match AppConfig::from_env(&env) {
@@ -75,8 +146,82 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_async("/", handle)
         .post_async("/", handle)
         .get_async("/health", |_req, _ctx| async { Response::ok("ok") })
+        .get_async("/add", add_form_route)
+        .post_async("/add", add_route)
         .run(req, env)
         .await
+}
+
+async fn add_form_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let response = reading_list::handle_add_form(
+        &ctx.data.tokens,
+        query.get("token").map(String::as_str),
+    );
+    reading_list_response(response)
+}
+
+async fn add_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let form = match req.form_data().await {
+        Ok(form) => form,
+        Err(_) => {
+            return reading_list_response(reading_list::bad_request(
+                "The form body could not be read.",
+            ))
+        }
+    };
+    let input = reading_list::AddForm {
+        token: form.get_field("token"),
+        source_url: form.get_field("sourceUrl"),
+        title: form.get_field("title"),
+    };
+    let response = reading_list::handle_add(
+        &ctx.data.list,
+        &ctx.data.tokens,
+        input,
+        random_key()?,
+        now_rfc3339(),
+    )
+    .await;
+    reading_list_response(response)
+}
+
+fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<Response> {
+    match response {
+        reading_list::ReadingListResponse::Html(page) => {
+            let mut response = Response::from_html(&page.body)?.with_status(page.status);
+            response
+                .headers_mut()
+                .set("Content-Security-Policy", CONTENT_SECURITY_POLICY)?;
+            Ok(response)
+        }
+    }
+}
+
+fn random_key() -> Result<String> {
+    let global = js_sys::global();
+    let crypto = js_sys::Reflect::get(&global, &JsValue::from_str("crypto"))?;
+    let random_uuid = js_sys::Reflect::get(&crypto, &JsValue::from_str("randomUUID"))?;
+    let random_uuid = random_uuid.dyn_into::<js_sys::Function>()?;
+    let value = random_uuid.call0(&crypto)?;
+    value.as_string().ok_or_else(|| {
+        worker::Error::RustError("crypto.randomUUID did not return a key".to_string())
+    })
+}
+
+fn now_rfc3339() -> String {
+    String::from(js_sys::Date::new_0().to_iso_string())
+}
+
+fn kv_error(err: worker::KvError) -> String {
+    match err {
+        worker::KvError::JavaScript(value) => format_js_error(&value),
+        worker::KvError::Serialization(err) => err.to_string(),
+        worker::KvError::InvalidKvStore(binding) => {
+            format!("KV binding is invalid: {binding}")
+        }
+    }
 }
 
 async fn handle(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
@@ -266,6 +411,7 @@ fn status_for(err: &Error) -> u16 {
     }
 }
 
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'";
 const BROWSER_RENDER_TIMEOUT_MS: u32 = 30_000;
 const MAX_RENDER_HTML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
