@@ -33,7 +33,9 @@ GET  /delete?token=<list token>&id=<key>
 - Every reading-list response sends `Cache-Control: no-store`.
 - `/add` saves a public HTTP(S) article URL without fetching it. An empty
   title becomes the host and path. Saving the same URL again replaces its
-  title and save time.
+  title and save time. The submitted and normalized URLs must each be at
+  most 2,048 bytes. The final display title, including a derived title, must
+  be at most 1,000 bytes. Longer inputs get `400` before KV access.
 - Entries expire after 30 days. The list holds 50 entries and evicts the
   oldest entry when a new entry exceeds the cap.
 - `/list` shows entries newest first. Its read links use `kepub=1`, which

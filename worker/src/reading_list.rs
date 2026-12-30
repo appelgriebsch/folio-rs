@@ -92,6 +92,8 @@ pub trait ArticleRenderer {
 
 pub const ENTRY_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const ENTRY_CAP: usize = 50;
+const MAX_SOURCE_URL_BYTES: usize = 2_048;
+const MAX_TITLE_BYTES: usize = 1_000;
 
 const STYLE: &str = "html{background:#fff;color:#000;font-family:sans-serif;}body{display:block;margin:0 auto;padding:16px;max-width:44rem;}h1{font-size:1.5rem;}ul{display:block;margin:0;padding:0;list-style:none;}li{display:block;margin:0 0 24px;padding:0;border-bottom:1px solid #000;}.title{display:block;min-height:44px;padding:12px 0;color:#000;text-decoration:underline;font-weight:bold;line-height:1.3;word-wrap:break-word;overflow-wrap:break-word;}small{display:block;color:#000;font-size:0.9rem;}.delete{display:block;min-height:44px;padding:12px 0;color:#000;text-decoration:underline;}label{display:block;margin:16px 0 4px;}input{display:block;box-sizing:border-box;width:100%;min-height:44px;font-size:1rem;}button{display:block;min-width:44px;min-height:44px;margin-top:16px;font-size:1rem;}a{color:#000;}";
 
@@ -149,6 +151,9 @@ pub async fn handle_add<S: ReadingListStore + ?Sized>(
         Some(url) if !url.is_empty() => url,
         _ => return add_error(400, "Enter an article URL.", tokens),
     };
+    if source_url.len() > MAX_SOURCE_URL_BYTES {
+        return add_error(400, "The article URL must be at most 2,048 bytes.", tokens);
+    }
     let url = match service::require_public_http_url(source_url) {
         Ok(url) => url,
         Err(_) => {
@@ -160,6 +165,13 @@ pub async fn handle_add<S: ReadingListStore + ?Sized>(
         }
     };
     let normalized_url = url.to_string();
+    if normalized_url.len() > MAX_SOURCE_URL_BYTES {
+        return add_error(
+            400,
+            "The article URL must be at most 2,048 bytes after normalization.",
+            tokens,
+        );
+    }
     let title = match display_title(&normalized_url, form.title.as_deref()) {
         Ok(title) => title,
         Err(_) => {
@@ -170,6 +182,13 @@ pub async fn handle_add<S: ReadingListStore + ?Sized>(
             )
         }
     };
+    if title.len() > MAX_TITLE_BYTES {
+        return add_error(
+            400,
+            "The title must be at most 1,000 bytes. Enter a shorter custom title or use a shorter URL.",
+            tokens,
+        );
+    }
     let mut entries = match store.list().await {
         Ok(entries) => entries,
         Err(_) => {
@@ -1277,5 +1296,96 @@ mod tests {
         for response in responses {
             assert_eq!(response.cache_control(), "no-store");
         }
+    }
+
+    #[test]
+    fn add_rejects_a_source_url_over_2048_bytes_before_using_the_store() {
+        let store = MemoryStore::default();
+        let url = format!("https://example.com/{}", "a".repeat(2_048));
+        let mut form = form(&url);
+        form.title = Some("Story".to_string());
+        let page = html(block_on(handle_add(
+            &store,
+            &tokens(),
+            form,
+            "new-id".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        )));
+        assert_eq!(page.status, 400);
+        assert!(page.body.contains("2,048 bytes"));
+        assert_eq!(store.call_count(), 0);
+    }
+
+    #[test]
+    fn add_rejects_a_utf8_title_over_1000_bytes_before_using_the_store() {
+        let store = MemoryStore::default();
+        let mut form = form("https://example.com/story");
+        form.title = Some("é".repeat(501));
+        let page = html(block_on(handle_add(
+            &store,
+            &tokens(),
+            form,
+            "new-id".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        )));
+        assert_eq!(page.status, 400);
+        assert!(page.body.contains("1,000 bytes"));
+        assert_eq!(store.call_count(), 0);
+    }
+
+    #[test]
+    fn add_rejects_an_overlong_derived_title_before_using_the_store() {
+        let store = MemoryStore::default();
+        let url = format!("https://example.com/{}", "a".repeat(1_100));
+        let page = html(block_on(handle_add(
+            &store,
+            &tokens(),
+            form(&url),
+            "new-id".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        )));
+        assert_eq!(page.status, 400);
+        assert!(page.body.contains("1,000 bytes"));
+        assert!(page.body.contains("custom title"));
+        assert_eq!(store.call_count(), 0);
+    }
+
+    #[test]
+    fn add_rejects_a_normalized_source_url_over_2048_bytes() {
+        let store = MemoryStore::default();
+        let url = format!("https://example.com/{}", "é".repeat(600));
+        assert!(url.len() <= 2_048);
+        let mut form = form(&url);
+        form.title = Some("Story".to_string());
+        let page = html(block_on(handle_add(
+            &store,
+            &tokens(),
+            form,
+            "new-id".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        )));
+        assert_eq!(page.status, 400);
+        assert!(page.body.contains("2,048 bytes"));
+        assert_eq!(store.call_count(), 0);
+    }
+
+    #[test]
+    fn add_accepts_source_url_and_utf8_title_at_the_byte_limits() {
+        let store = MemoryStore::default();
+        let prefix = "https://example.com/";
+        let url = format!("{prefix}{}", "a".repeat(2_048 - prefix.len()));
+        assert_eq!(url.len(), 2_048);
+        let mut form = form(&url);
+        form.title = Some("é".repeat(500));
+        assert_eq!(form.title.as_ref().unwrap().len(), 1_000);
+        let page = html(block_on(handle_add(
+            &store,
+            &tokens(),
+            form,
+            "new-id".to_string(),
+            "2026-02-01T00:00:00Z".to_string(),
+        )));
+        assert_eq!(page.status, 200);
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
     }
 }
