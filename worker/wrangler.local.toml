@@ -1,0 +1,16 @@
+name = "folio-local"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+[browser]
+binding = "BROWSER"
+
+[[ratelimits]]
+name = "GENERATE_LIMIT"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }
+
+[[kv_namespaces]]
+binding = "LIST"
+id = "REPLACE_WITH_LIST_NAMESPACE_ID"

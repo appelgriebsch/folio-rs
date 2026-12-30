@@ -9,6 +9,7 @@
 //! or rendering. `GET /health` stays open.
 
 mod reading_list;
+mod wrangler_config;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
