@@ -1,12 +1,19 @@
 use dom_query::{Document, NodeRef};
 use image::ImageFormat;
 use reqwest::Client;
+use std::time::Duration;
 use url::Url;
 
 use crate::error::Error;
 
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGES: usize = 50;
+const MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const SHORT_DATA_BASE64: usize = 140;
+
+fn image_budget_exceeded(used: usize, additional: usize) -> bool {
+    used.saturating_add(additional) > MAX_TOTAL_IMAGE_BYTES
+}
 
 #[derive(Debug, Clone)]
 pub struct EmbeddedImage {
@@ -18,11 +25,18 @@ pub struct EmbeddedImage {
 #[derive(Debug, Default)]
 pub struct ImageWarnings {
     pub urls: Vec<String>,
+    limit: Option<&'static str>,
 }
 
 impl ImageWarnings {
     pub fn push(&mut self, url: &str) {
         self.urls.push(warn_url(url));
+    }
+
+    fn push_limit(&mut self, message: &'static str) {
+        if self.limit.is_none() {
+            self.limit = Some(message);
+        }
     }
 
     pub fn emit(&self) {
@@ -33,6 +47,9 @@ impl ImageWarnings {
         let rest = self.urls.len().saturating_sub(10);
         if rest > 0 {
             crate::log_line(&format!("warning: omitted {rest} more images"));
+        }
+        if let Some(message) = self.limit {
+            crate::log_line(&format!("warning: {message}"));
         }
     }
 }
@@ -511,10 +528,11 @@ pub async fn download_images(
         }
     }
     let mut embedded = Vec::new();
+    let mut total_bytes = 0;
     let mut cache: Vec<(String, Option<String>)> = Vec::new();
-    for img in imgs {
-        let list = attr(&img, "data-folio-src")
-            .or_else(|| attr(&img, "src"))
+    for (index, img) in imgs.iter().enumerate() {
+        let list = attr(img, "data-folio-src")
+            .or_else(|| attr(img, "src"))
             .unwrap_or_default();
         let urls: Vec<String> = list.split_whitespace().map(str::to_string).collect();
         img.remove_attr("data-folio-src");
@@ -522,12 +540,34 @@ pub async fn download_images(
             img.remove_from_parent();
             continue;
         }
-        match first_embedded(client, &urls, &mut cache, &mut embedded, warnings).await {
-            Some(href) => img.set_attr("src", &href),
-            None => img.remove_from_parent(),
+        match first_embedded(
+            client,
+            &urls,
+            &mut cache,
+            &mut embedded,
+            &mut total_bytes,
+            warnings,
+        )
+        .await
+        {
+            FirstEmbedded::Embedded(href) => img.set_attr("src", &href),
+            FirstEmbedded::Skipped => img.remove_from_parent(),
+            FirstEmbedded::LimitReached(message) => {
+                for remaining in &imgs[index..] {
+                    remaining.remove_from_parent();
+                }
+                warnings.push_limit(message);
+                break;
+            }
         }
     }
     Ok((doc.tree.root().inner_html().to_string(), embedded))
+}
+
+enum FirstEmbedded {
+    Embedded(String),
+    Skipped,
+    LimitReached(&'static str),
 }
 
 async fn first_embedded(
@@ -535,27 +575,39 @@ async fn first_embedded(
     urls: &[String],
     cache: &mut Vec<(String, Option<String>)>,
     embedded: &mut Vec<EmbeddedImage>,
+    total_bytes: &mut usize,
     warnings: &mut ImageWarnings,
-) -> Option<String> {
+) -> FirstEmbedded {
     for url in urls {
         if let Some((_, cached)) = cache.iter().find(|(key, _)| key == url) {
-            if cached.is_some() {
-                return cached.clone();
+            if let Some(href) = cached {
+                return FirstEmbedded::Embedded(href.clone());
             }
             continue;
         }
+        if embedded.len() >= MAX_IMAGES {
+            return FirstEmbedded::LimitReached(
+                "image count cap reached; omitted remaining images",
+            );
+        }
         match fetch_image(client, url, embedded.len() + 1).await {
             Ok(asset) => {
+                if image_budget_exceeded(*total_bytes, asset.bytes.len()) {
+                    return FirstEmbedded::LimitReached(
+                        "total image byte cap reached; omitted remaining images",
+                    );
+                }
                 let href = asset.href.clone();
+                *total_bytes += asset.bytes.len();
                 embedded.push(asset);
                 cache.push((url.clone(), Some(href.clone())));
-                return Some(href);
+                return FirstEmbedded::Embedded(href);
             }
             Err(()) => cache.push((url.clone(), None)),
         }
     }
     warnings.push(&urls[0]);
-    None
+    FirstEmbedded::Skipped
 }
 
 async fn fetch_image(client: &Client, url: &str, index: usize) -> Result<EmbeddedImage, ()> {
@@ -582,7 +634,12 @@ async fn load_image_bytes(client: &Client, url: &str) -> Result<(Option<String>,
     if crate::fetch::public_host_policy(url).is_err() {
         return Err(());
     }
-    let response = client.get(parsed).send().await.map_err(|_| ())?;
+    let response = client
+        .get(parsed)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|_| ())?;
     #[cfg(target_arch = "wasm32")]
     if crate::fetch::public_host_policy(response.url().as_str()).is_err() {
         return Err(());
@@ -1006,7 +1063,10 @@ fn attr(node: &NodeRef<'_>, name: &str) -> Option<String> {
 mod tests {
     use url::Url;
 
-    use super::{accept_image, flatten_images, parse_srcset, recover_specials};
+    use super::{
+        ImageWarnings, accept_image, download_images, flatten_images, image_budget_exceeded,
+        parse_srcset, recover_specials,
+    };
     use dom_query::Document;
     use image::ImageEncoder;
 
@@ -1165,6 +1225,31 @@ mod tests {
         assert!(super::decode_cover(&png, Some("image/avif")).is_none());
         assert!(super::decode_cover(&tiny_png(399, 200), Some("image/png")).is_none());
         assert!(super::decode_cover(&png, Some("image/png")).is_some());
+    }
+
+    #[test]
+    fn aggregate_image_budget_has_an_exact_boundary() {
+        const CAP: usize = 16 * 1024 * 1024;
+        assert!(!image_budget_exceeded(CAP - 1, 1));
+        assert!(image_budget_exceeded(CAP, 1));
+    }
+
+    #[tokio::test]
+    async fn download_images_caps_unique_images_and_removes_the_remainder() {
+        let html = (0..52)
+            .map(|index| {
+                format!(
+                    "<img src=\"data:image/svg+xml;cache={index},%3Csvg%3E%3Crect%2F%3E%3C%2Fsvg%3E\">"
+                )
+            })
+            .collect::<String>();
+        let client = crate::fetch::client().unwrap();
+        let mut warnings = ImageWarnings::default();
+        let (cleaned, embedded) = download_images(&html, &client, &mut warnings)
+            .await
+            .unwrap();
+        assert_eq!(embedded.len(), 50);
+        assert_eq!(cleaned.matches("<img").count(), 50);
     }
 
     fn tiny_png(width: u32, height: u32) -> Vec<u8> {

@@ -42,6 +42,10 @@ folio --format pdf -v https://example.com/story
 
 Exit 2 means the command line or the URL was rejected. Exit 1 means the fetch, the article, or the write failed. If the page has no article text, folio says that it only reads the fetched HTML and does not run JavaScript.
 
+## Limits
+
+Composition stops after 60 seconds, and each outbound request stops after 30 seconds. Documents with more than 10,000 elements are rejected. Folio embeds at most 50 unique article images and 16 MiB of article image data; remaining images are omitted with a warning. Each image still has its own 4 MiB cap.
+
 ## What the PDF contains
 
 `--format pdf` writes one A4 PDF (210×297 mm, 20 mm margins) of the same article. It starts with the title, then the byline and date when the page has them, then the body. There is no cover page. Text is IBM Plex Serif, bundled with the program. System fonts are not used. If the article contains a character that font cannot draw, folio prints one warning and still writes the PDF.

@@ -27,6 +27,12 @@ unicode-normalization = "0.1"
 url = "2"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
 # Native-only dependencies: the CLI binary, its interrupt handler, and the
 # printpdf-based PDF renderer do not compile to wasm32-unknown-unknown.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

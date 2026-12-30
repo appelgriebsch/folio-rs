@@ -158,10 +158,7 @@ impl TempFile {
                 .collect::<Vec<_>>()
                 .join("");
             let mut path = final_path.to_path_buf();
-            path.set_file_name(format!(
-                ".{name}.{}.{suffix}.folio-tmp",
-                std::process::id()
-            ));
+            path.set_file_name(format!(".{name}.{}.{suffix}.folio-tmp", std::process::id()));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
                     if let Ok(mut guard) = TEMP_PATH.lock() {

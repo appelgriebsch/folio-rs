@@ -10,6 +10,12 @@ use crate::fetch;
 use crate::format::Format;
 use crate::publish;
 use crate::slug::slug_from_title;
+#[cfg(target_arch = "wasm32")]
+use std::future::Future;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::JsFuture;
 
 pub use crate::images::EmbeddedImage;
 pub use crate::meta::PageMeta;
@@ -151,9 +157,61 @@ fn ipv6_is_public(ip: std::net::Ipv6Addr) -> bool {
     true
 }
 
+const COMPOSITION_TIMEOUT_MS: u32 = 60_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn bounded<F: std::future::Future>(future: F, millis: u32) -> Option<F::Output> {
+    tokio::time::timeout(std::time::Duration::from_millis(u64::from(millis)), future)
+        .await
+        .ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn bounded<F: Future>(future: F, millis: u32) -> Option<F::Output> {
+    let timeout = JsFuture::from(timeout_promise(millis));
+    futures_util::pin_mut!(future);
+    futures_util::pin_mut!(timeout);
+    match futures_util::future::select(future, timeout).await {
+        futures_util::future::Either::Left((output, _)) => Some(output),
+        futures_util::future::Either::Right(_) => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn timeout_promise(millis: u32) -> js_sys::Promise {
+    let global = js_sys::global();
+    let Ok(set_timeout) =
+        js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("setTimeout"))
+    else {
+        return js_sys::Promise::new(&mut |_, _| {});
+    };
+    let set_timeout: &js_sys::Function = set_timeout.unchecked_ref();
+    js_sys::Promise::new(&mut |_resolve, reject| {
+        let reject: js_sys::Function = reject.unchecked_into();
+        let on_elapsed = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = reject.call1(
+                &wasm_bindgen::JsValue::NULL,
+                &wasm_bindgen::JsValue::from_str("composition timed out"),
+            );
+        });
+        let _ = set_timeout.call2(&global, &on_elapsed, &wasm_bindgen::JsValue::from(millis));
+    })
+}
+
 /// Fetch and compose the article without writing any file.
 pub async fn compose_url(req: &RenderRequest) -> Result<Composed, Error> {
     let typed = require_http_url(&req.url)?;
+    let result = bounded(compose_typed(req, typed), COMPOSITION_TIMEOUT_MS).await;
+    match result {
+        Some(result) => result,
+        None => Err(Error::Fetch {
+            url: req.url.clone(),
+            reason: "composition timed out".to_string(),
+        }),
+    }
+}
+
+async fn compose_typed(req: &RenderRequest, typed: url::Url) -> Result<Composed, Error> {
     let http = fetch::client()?;
     let page = fetch::fetch_html(&http, &typed, req.verbose).await?;
     publish::choose_source(&http, &page, &typed, req.format, req.verbose).await
@@ -210,7 +268,7 @@ async fn pdf_bytes(_composed: Composed) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_name, require_public_http_url};
+    use super::{bounded, file_name, require_public_http_url};
     use crate::Format;
 
     #[test]
@@ -288,6 +346,38 @@ mod tests {
             );
         }
         assert!(super::require_http_url("ftp://example.com/x").is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_returns_timely_output() {
+        assert_eq!(bounded(async { 7 }, 1_000).await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn bounded_cancels_the_future_on_timeout() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Cancelled(Rc<Cell<bool>>);
+
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let cancelled = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&cancelled);
+        let output = bounded(
+            async move {
+                let _guard = Cancelled(flag);
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            },
+            1,
+        )
+        .await;
+        assert_eq!(output, None);
+        assert!(cancelled.get());
     }
 
     #[test]

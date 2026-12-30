@@ -567,9 +567,8 @@ mod tests {
     use super::{
         bad_request, display_title, epub_file_name, escape_html, handle_add, handle_add_form,
         handle_delete, handle_delete_form, handle_list, handle_read, service_error, AddForm,
-        ArticleRenderer,
-        ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle, StoredEntry,
-        Tokens, ENTRY_TTL_SECS,
+        ArticleRenderer, ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle,
+        StoredEntry, Tokens, ENTRY_TTL_SECS,
     };
     use std::collections::HashMap;
     use std::future::Future;

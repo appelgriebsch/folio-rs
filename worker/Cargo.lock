@@ -851,8 +851,10 @@ dependencies = [
  "dom_query 0.27.0",
  "dom_smoothie",
  "encoding_rs",
+ "futures-util",
  "getrandom 0.4.3",
  "image",
+ "js-sys",
  "printpdf",
  "rbook",
  "reqwest",
@@ -862,6 +864,8 @@ dependencies = [
  "unicode-linebreak",
  "unicode-normalization",
  "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "zip 8.6.0",
 ]
 

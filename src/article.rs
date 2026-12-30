@@ -3,6 +3,8 @@ use dom_smoothie::{Config, Readability, ReadabilityError};
 
 use crate::error::Error;
 
+const MAX_ARTICLE_ELEMENTS: usize = 10_000;
+
 pub struct ArticleHtml {
     pub html: String,
 }
@@ -12,6 +14,7 @@ pub fn extract_article(html: &str, base: &url::Url, page_url: &str) -> Result<Ar
     // Short articles are still articles. The default threshold is sized for a full page score.
     let config = Config {
         char_threshold: 20,
+        max_elements_to_parse: MAX_ARTICLE_ELEMENTS,
         ..Config::default()
     };
     let mut readability = Readability::new(html.as_str(), Some(base.as_str()), Some(config))
@@ -368,6 +371,18 @@ mod tests {
         );
         assert_eq!(again.matches("<h1>").count(), 1, "{again}");
         assert_eq!(again.matches("Andrew Cunningham").count(), 1, "{again}");
+    }
+
+    #[test]
+    fn reader_rejects_documents_above_the_element_cap() {
+        let body = "<p>This is a complete article paragraph with enough useful text for reader extraction.</p>"
+            .repeat(10_001);
+        let html = page(&body);
+        let base = url::Url::parse("https://news.example/review").unwrap();
+        let Err(err) = extract_article(&html, &base, base.as_str()) else {
+            panic!("document above the element cap was accepted");
+        };
+        assert!(matches!(err, Error::ArticleTooLarge(_)));
     }
 
     #[test]
