@@ -1,4 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use reqwest::Client;
@@ -29,9 +28,6 @@ pub(crate) fn public_host_policy(raw: &str) -> Result<(), Error> {
 }
 
 pub fn client() -> Result<Client, Error> {
-    // Timeouts and the redirect policy hook exist on native clients only;
-    // the wasm32 client runs inside the Fetch API, which applies its own
-    // redirect and deadline handling.
     #[cfg(not(target_arch = "wasm32"))]
     let builder = Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -63,6 +59,7 @@ pub async fn fetch_html(http: &Client, typed_url: &Url, verbose: bool) -> Result
     }
     let response = http
         .get(typed_url.clone())
+        .timeout(Duration::from_secs(30))
         .send()
         .await
         .map_err(|err| fetch_err(typed_url, err))?;

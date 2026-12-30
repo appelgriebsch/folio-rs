@@ -295,6 +295,31 @@ pub async fn handle_list<S: ReadingListStore + ?Sized>(
     ))
 }
 
+pub fn handle_delete_form(
+    tokens: &Tokens,
+    token: Option<&str>,
+    id: Option<&str>,
+) -> ReadingListResponse {
+    if !token.is_some_and(|token| constant_time_eq(token, &tokens.list)) {
+        return forbidden();
+    }
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return list_error(
+            400,
+            "Could not delete article",
+            "The entry id is missing.",
+            tokens,
+        );
+    };
+    let token = escape_html(&tokens.list);
+    let id = escape_html(id);
+    let list_url = escape_html(&capability_url("/list", &tokens.list, None, None));
+    let body = format!(
+        "<h1>Delete article</h1><p>Delete this article from the reading list?</p><form method=\"post\" action=\"/delete\"><input type=\"hidden\" name=\"token\" value=\"{token}\"><input type=\"hidden\" name=\"id\" value=\"{id}\"><button type=\"submit\">Delete article</button></form><p><a href=\"{list_url}\">Cancel</a></p>"
+    );
+    html(html_page(200, "Delete article", &body))
+}
+
 pub async fn handle_delete<S: ReadingListStore + ?Sized>(
     store: &S,
     tokens: &Tokens,
@@ -541,9 +566,9 @@ fn error_page(
 mod tests {
     use super::{
         bad_request, display_title, epub_file_name, escape_html, handle_add, handle_add_form,
-        handle_delete, handle_list, handle_read, service_error, AddForm, ArticleRenderer,
-        ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle, StoredEntry,
-        Tokens, ENTRY_TTL_SECS,
+        handle_delete, handle_delete_form, handle_list, handle_read, service_error, AddForm,
+        ArticleRenderer, ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle,
+        StoredEntry, Tokens, ENTRY_TTL_SECS,
     };
     use std::collections::HashMap;
     use std::future::Future;
@@ -1007,6 +1032,21 @@ mod tests {
             Some("list-secret"),
         )));
         assert!(page.body.find("New title").unwrap() < page.body.find("Other story").unwrap());
+    }
+
+    #[test]
+    fn delete_form_requires_post_and_escapes_capability_fields() {
+        let page = html(handle_delete_form(
+            &tokens(),
+            Some("list-secret"),
+            Some("entry\"<id>"),
+        ));
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("method=\"post\""));
+        assert!(page.body.contains("action=\"/delete\""));
+        assert!(page.body.contains("value=\"entry&quot;&lt;id&gt;\""));
+        assert!(page.body.contains("Delete article"));
+        assert!(page.body.contains("Cancel"));
     }
 
     #[test]

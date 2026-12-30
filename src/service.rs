@@ -10,6 +10,12 @@ use crate::fetch;
 use crate::format::Format;
 use crate::publish;
 use crate::slug::slug_from_title;
+#[cfg(target_arch = "wasm32")]
+use std::future::Future;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::JsFuture;
 
 pub use crate::images::EmbeddedImage;
 pub use crate::meta::PageMeta;
@@ -73,31 +79,43 @@ fn host_is_public(host: url::Host<&str>) -> bool {
     match host {
         url::Host::Domain(domain) => {
             let lower = domain.to_ascii_lowercase();
-            !(lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-                || lower.ends_with(".home.arpa"))
+            let lower = lower.trim_end_matches('.');
+            !lower.is_empty()
+                && !(lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal")
+                    || lower.ends_with(".home.arpa"))
         }
         url::Host::Ipv4(ip) => ipv4_is_public(ip),
         url::Host::Ipv6(ip) => ipv6_is_public(ip),
     }
 }
 
+const NON_PUBLIC_IPV4: &[(u32, u8)] = &[
+    (0x0000_0000, 8),
+    (0x0a00_0000, 8),
+    (0x6440_0000, 10),
+    (0x7f00_0000, 8),
+    (0xa9fe_0000, 16),
+    (0xac10_0000, 12),
+    (0xc000_0000, 24),
+    (0xc000_0200, 24),
+    (0xc058_6300, 24),
+    (0xc0a8_0000, 16),
+    (0xc612_0000, 15),
+    (0xc633_6400, 24),
+    (0xcb00_7100, 24),
+    (0xe000_0000, 4),
+    (0xf000_0000, 4),
+];
+
 fn ipv4_is_public(ip: std::net::Ipv4Addr) -> bool {
-    if ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-    {
-        return false;
-    }
-    let octets = ip.octets();
-    // 100.64.0.0/10 carrier-grade NAT is not covered by `is_private`.
-    !(octets[0] == 100 && octets[1] & 0xc0 == 64)
+    let address = u32::from(ip);
+    !NON_PUBLIC_IPV4.iter().any(|(network, prefix)| {
+        let mask = u32::MAX << (32 - u32::from(*prefix));
+        address & mask == network & mask
+    })
 }
 
 fn ipv6_is_public(ip: std::net::Ipv6Addr) -> bool {
@@ -105,36 +123,95 @@ fn ipv6_is_public(ip: std::net::Ipv6Addr) -> bool {
         return false;
     }
     let segments = ip.segments();
-    // fe80::/10 link-local and fc00::/7 unique-local.
-    if segments[0] & 0xffc0 == 0xfe80 || segments[0] & 0xfe00 == 0xfc00 {
+    if segments[..6].iter().all(|&segment| segment == 0)
+        || segments[0] & 0xffc0 == 0xfe80
+        || segments[0] & 0xfe00 == 0xfc00
+        || segments[0] & 0xffc0 == 0xfec0
+        || segments[0] == 0x0100 && segments[1..4].iter().all(|&segment| segment == 0)
+        || segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 1
+        || segments[0] == 0x2001
+            && (segments[1] == 0
+                || segments[1] == 0x0db8
+                || segments[1] & 0xfff0 == 0x0010
+                || segments[1] & 0xfff0 == 0x0020
+                || segments[1] == 2 && segments[2] == 0)
+        || segments[0] == 0x2002
+        || segments[0] == 0x3fff && segments[1] & 0xf000 == 0
+        || segments[0] == 0x5f00
+    {
         return false;
     }
-    // 2001:db8::/32 documentation.
-    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return false;
-    }
-    // ::ffff:0:0/96 IPv4-mapped, ::/96 IPv4-compatible, and 64:ff9b::/96
-    // NAT64 all embed an IPv4 address in the last 32 bits; judge that.
-    let embeds_ipv4 = (segments[..5].iter().all(|&seg| seg == 0) && segments[5] == 0xffff)
-        || segments[..6].iter().all(|&seg| seg == 0)
-        || (segments[0] == 0x0064
-            && segments[1] == 0xff9b
-            && segments[2..6].iter().all(|&seg| seg == 0));
-    if embeds_ipv4 {
-        let v4 = std::net::Ipv4Addr::from([
+    let mapped = segments[..5].iter().all(|&segment| segment == 0) && segments[5] == 0xffff;
+    let nat64 = segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2..6].iter().all(|&segment| segment == 0);
+    if mapped || nat64 {
+        let embedded = std::net::Ipv4Addr::from([
             (segments[6] >> 8) as u8,
             segments[6] as u8,
             (segments[7] >> 8) as u8,
             segments[7] as u8,
         ]);
-        return ipv4_is_public(v4);
+        return ipv4_is_public(embedded);
     }
     true
+}
+
+const COMPOSITION_TIMEOUT_MS: u32 = 60_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn bounded<F: std::future::Future>(future: F, millis: u32) -> Option<F::Output> {
+    tokio::time::timeout(std::time::Duration::from_millis(u64::from(millis)), future)
+        .await
+        .ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn bounded<F: Future>(future: F, millis: u32) -> Option<F::Output> {
+    let timeout = JsFuture::from(timeout_promise(millis));
+    futures_util::pin_mut!(future);
+    futures_util::pin_mut!(timeout);
+    match futures_util::future::select(future, timeout).await {
+        futures_util::future::Either::Left((output, _)) => Some(output),
+        futures_util::future::Either::Right(_) => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn timeout_promise(millis: u32) -> js_sys::Promise {
+    let global = js_sys::global();
+    let Ok(set_timeout) =
+        js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("setTimeout"))
+    else {
+        return js_sys::Promise::new(&mut |_, _| {});
+    };
+    let set_timeout: &js_sys::Function = set_timeout.unchecked_ref();
+    js_sys::Promise::new(&mut |_resolve, reject| {
+        let reject: js_sys::Function = reject.unchecked_into();
+        let on_elapsed = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = reject.call1(
+                &wasm_bindgen::JsValue::NULL,
+                &wasm_bindgen::JsValue::from_str("composition timed out"),
+            );
+        });
+        let _ = set_timeout.call2(&global, &on_elapsed, &wasm_bindgen::JsValue::from(millis));
+    })
 }
 
 /// Fetch and compose the article without writing any file.
 pub async fn compose_url(req: &RenderRequest) -> Result<Composed, Error> {
     let typed = require_http_url(&req.url)?;
+    let result = bounded(compose_typed(req, typed), COMPOSITION_TIMEOUT_MS).await;
+    match result {
+        Some(result) => result,
+        None => Err(Error::Fetch {
+            url: req.url.clone(),
+            reason: "composition timed out".to_string(),
+        }),
+    }
+}
+
+async fn compose_typed(req: &RenderRequest, typed: url::Url) -> Result<Composed, Error> {
     let http = fetch::client()?;
     let page = fetch::fetch_html(&http, &typed, req.verbose).await?;
     publish::choose_source(&http, &page, &typed, req.format, req.verbose).await
@@ -191,7 +268,7 @@ async fn pdf_bytes(_composed: Composed) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_name, require_public_http_url};
+    use super::{bounded, file_name, require_public_http_url};
     use crate::Format;
 
     #[test]
@@ -209,10 +286,28 @@ mod tests {
             "http://[fc00::1]/x",
             "http://[::ffff:127.0.0.1]/x",
             "http://[64:ff9b::10.0.0.5]/x",
+            "http://[100::1]/x",
+            "http://[2001:2::1]/x",
+            "http://[2002:7f00:1::]/x",
+            "http://[fec0::1]/x",
+            "http://[3fff::1]/x",
+            "http://[5f00::1]/x",
+            "http://[64:ff9b:1::1]/x",
             "http://localhost/x",
+            "http://localhost./x",
             "http://foo.localhost/x",
+            "http://foo.localhost./x",
             "http://printer.local/x",
+            "http://printer.local./x",
             "http://nas.internal/x",
+            "http://nas.internal./x",
+            "http://0.0.0.1/x",
+            "http://192.0.0.1/x",
+            "http://192.88.99.1/x",
+            "http://198.18.0.1/x",
+            "http://198.19.255.255/x",
+            "http://240.0.0.1/x",
+            "http://255.255.255.254/x",
             "ftp://example.com/x",
             "file:///etc/passwd",
         ] {
@@ -227,7 +322,10 @@ mod tests {
     fn require_public_http_url_accepts_public_hosts() {
         for raw in [
             "https://example.com/article",
+            "https://example.com./article",
             "http://8.8.8.8/x",
+            "http://198.20.0.1/x",
+            "http://223.255.255.255/x",
             "https://[2606:4700:4700::1111]/x",
         ] {
             assert!(
@@ -248,6 +346,38 @@ mod tests {
             );
         }
         assert!(super::require_http_url("ftp://example.com/x").is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_returns_timely_output() {
+        assert_eq!(bounded(async { 7 }, 1_000).await, Some(7));
+    }
+
+    #[tokio::test]
+    async fn bounded_cancels_the_future_on_timeout() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Cancelled(Rc<Cell<bool>>);
+
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let cancelled = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&cancelled);
+        let output = bounded(
+            async move {
+                let _guard = Cancelled(flag);
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            },
+            1,
+        )
+        .await;
+        assert_eq!(output, None);
+        assert!(cancelled.get());
     }
 
     #[test]

@@ -16,7 +16,8 @@ GET  /add?token=<add token>
 POST /add      form fields: token, sourceUrl, title (optional)
 GET  /list?token=<list token>
 GET  /read?token=<list token>&id=<key>&kepub=0|1
-GET  /delete?token=<list token>&id=<key>
+GET  /delete?token=<list token>&id=<key>  -> confirmation form
+POST /delete      form fields: token, id
 ```
 
 - `sourceUrl` is required and must be a public `http` or `https` URL:
@@ -51,9 +52,13 @@ GET  /delete?token=<list token>&id=<key>
   Use `kepub=0` for a regular `.epub` name.
 - `/read` renders the EPUB on tap through the same pipeline and host policy
   as `/`. Missing or expired entries answer `410`.
-- `/delete` answers `303` back to the list. Delete uses GET because the
-  capability token in the URL is the authority; there is no cookie-based
-  ambient authority.
+- Composition stops after 60 seconds, and each outbound request stops after
+  30 seconds. Documents over 10,000 elements are rejected. At most 50 unique
+  article images and 16 MiB of article image data are embedded; remaining
+  images are omitted with a warning.
+- `GET /delete` shows a confirmation form without changing the **reading list**.
+  `POST /delete` deletes the entry and answers `303` back to the list, so a
+  prefetch cannot delete it. The capability token authorizes both requests.
 
 EPUB is built entirely inside the Worker from the same pipeline as the CLI
 (reader view, sanitized article, embedded images, generated cover). PDF is
@@ -169,9 +174,12 @@ available at `https://staging-folio.<subdomain>.workers.dev` with automatic
 
 `.github/workflows/deploy.yml` runs **only on pushes to main** — never from
 PRs — so Cloudflare credentials are never exposed to PR CI (`ci.yml` has no
-tokens either).
+tokens either). The `test` and `worker` jobs must pass the root and Worker
+checks before **Staging** starts; **Production** requires **Staging** to pass.
+The production deploy shell fails on errors and missing output URLs.
 
-- **Staging** (`environment: staging`, no approval): preflights Cloudflare
+- **Staging** (`environment: staging`, no approval, `needs: [test, worker]`):
+  preflights Cloudflare
   credentials, checks namespace placeholders, builds the wasm bundle with
   pinned `worker-build` 0.1.14 + `wasm-bindgen` 0.2.130, deploys the
   **Worker Preview** with
@@ -186,9 +194,10 @@ tokens either).
   `wrangler deploy --env production` (Worker `folio`), then runs health and
   negative-authentication smokes.
 
-Each job has its own concurrency group with `cancel-in-progress: false`, so a
-newer push does not cancel a running deploy. Credentials are checked before
-building and are never printed.
+Staging and Production each use a target-wide concurrency group with
+`cancel-in-progress: false`, so a newer push does not cancel a running deploy
+or run concurrently with it. Credentials are checked before building and are
+never printed.
 
 Secrets are environment-scoped and **not shared across envs**: set
 `STAGING_CLOUDFLARE_API_TOKEN` + `STAGING_CLOUDFLARE_ACCOUNT_ID` on the
@@ -234,9 +243,12 @@ a Cloudflare rule for it if the deployment needs one.
   which rejects loopback, link-local, private, and other non-public hosts.
 - Host policy: `sourceUrl` and, on the Worker path, every redirect end
   target plus every image/cover URL must be public hosts. This includes
-  articles rendered through `/read`. A denied host answers `400`. The check
+  articles rendered through `/read`. A denied host answers `400`. Local names
+  with a trailing dot and special-purpose, documentation, benchmarking,
+  reserved, and deprecated transition IP ranges are rejected. The check still
   inspects the URL's host literal, not the IP it resolves to at fetch time;
-  Cloudflare's fetch path remains the boundary for DNS-based targets.
+  Cloudflare's fetch path remains the boundary for DNS-based targets and
+  intermediate redirects.
 - The existing `/` EPUB route is public behind the rate limit, and `/pdf`
   uses bearer auth. Reading-list routes use separate capability URLs: a
   leaked add URL grants save only, and a leaked list URL grants read and

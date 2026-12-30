@@ -3,6 +3,8 @@ use dom_smoothie::{Config, Readability, ReadabilityError};
 
 use crate::error::Error;
 
+const MAX_ARTICLE_ELEMENTS: usize = 10_000;
+
 pub struct ArticleHtml {
     pub html: String,
 }
@@ -12,6 +14,7 @@ pub fn extract_article(html: &str, base: &url::Url, page_url: &str) -> Result<Ar
     // Short articles are still articles. The default threshold is sized for a full page score.
     let config = Config {
         char_threshold: 20,
+        max_elements_to_parse: MAX_ARTICLE_ELEMENTS,
         ..Config::default()
     };
     let mut readability = Readability::new(html.as_str(), Some(base.as_str()), Some(config))
@@ -109,6 +112,9 @@ fn flat(text: &str) -> String {
 
 fn display_date(raw: &str) -> String {
     let trimmed = raw.trim();
+    if !trimmed.is_ascii() {
+        return trimmed.to_string();
+    }
     let normalized = trimmed.replace('/', "-");
     let bytes = normalized.as_bytes();
     if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
@@ -368,9 +374,26 @@ mod tests {
     }
 
     #[test]
+    fn reader_rejects_documents_above_the_element_cap() {
+        let body = "<p>This is a complete article paragraph with enough useful text for reader extraction.</p>"
+            .repeat(10_001);
+        let html = page(&body);
+        let base = url::Url::parse("https://news.example/review").unwrap();
+        let Err(err) = extract_article(&html, &base, base.as_str()) else {
+            panic!("document above the element cap was accepted");
+        };
+        assert!(matches!(err, Error::ArticleTooLarge(_)));
+    }
+
+    #[test]
     fn display_date_uses_the_calendar_day() {
         assert_eq!(display_date("2025-09-15T17:00:27+00:00"), "Sep 15, 2025");
         assert_eq!(display_date("2024-05-06"), "May 6, 2024");
         assert_eq!(display_date("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn display_date_preserves_non_ascii_input_without_panicking() {
+        assert_eq!(display_date("2024-05-€"), "2024-05-€");
     }
 }
