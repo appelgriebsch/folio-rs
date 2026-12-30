@@ -140,7 +140,10 @@ struct FolioRenderer;
 
 #[worker::async_trait::async_trait(?Send)]
 impl reading_list::ArticleRenderer for FolioRenderer {
-    async fn render(&self, url: &str) -> std::result::Result<reading_list::RenderedArticle, String> {
+    async fn render(
+        &self,
+        url: &str,
+    ) -> std::result::Result<reading_list::RenderedArticle, String> {
         let rendered = service::render(RenderRequest {
             url: url.to_string(),
             format: Format::Epub,
@@ -178,10 +181,8 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 async fn add_form_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
     let url = req.url()?;
     let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-    let response = reading_list::handle_add_form(
-        &ctx.data.tokens,
-        query.get("token").map(String::as_str),
-    );
+    let response =
+        reading_list::handle_add_form(&ctx.data.tokens, query.get("token").map(String::as_str));
     reading_list_response(response)
 }
 

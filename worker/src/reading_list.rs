@@ -74,12 +74,7 @@ pub enum ReadingListResponse {
 pub trait ReadingListStore {
     async fn list(&self) -> Result<Vec<StoredEntry>, String>;
     async fn get(&self, id: &str) -> Result<Option<StoredEntry>, String>;
-    async fn put(
-        &self,
-        id: &str,
-        entry: &ReadingListEntry,
-        ttl_secs: u64,
-    ) -> Result<(), String>;
+    async fn put(&self, id: &str, entry: &ReadingListEntry, ttl_secs: u64) -> Result<(), String>;
     async fn delete(&self, id: &str) -> Result<(), String>;
 }
 
@@ -145,13 +140,7 @@ pub async fn handle_add<S: ReadingListStore + ?Sized>(
     }
     let source_url = match form.source_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => url,
-        _ => {
-            return add_error(
-                400,
-                "Enter an article URL.",
-                tokens,
-            )
-        }
+        _ => return add_error(400, "Enter an article URL.", tokens),
     };
     let url = match service::require_public_http_url(source_url) {
         Ok(url) => url,
@@ -212,7 +201,12 @@ pub async fn handle_add<S: ReadingListStore + ?Sized>(
         entry: entry.clone(),
     });
     sort_entries(&mut entries);
-    evicted.extend(entries.iter().skip(ENTRY_CAP).map(|stored| stored.id.clone()));
+    evicted.extend(
+        entries
+            .iter()
+            .skip(ENTRY_CAP)
+            .map(|stored| stored.id.clone()),
+    );
     evicted.sort();
     evicted.dedup();
     for evicted_id in evicted {
@@ -389,17 +383,16 @@ pub async fn handle_read<S: ReadingListStore + ?Sized, R: ArticleRenderer + ?Siz
             )
         }
     };
-    let mut rendered = match renderer.render(&url).await {
-        Ok(rendered) => rendered,
-        Err(_) => {
-            return list_error(
+    let mut rendered =
+        match renderer.render(&url).await {
+            Ok(rendered) => rendered,
+            Err(_) => return list_error(
                 502,
                 "Could not read article",
                 "The article could not be fetched. Save it again from your phone and try again.",
                 tokens,
-            )
-        }
-    };
+            ),
+        };
     rendered.file_name = epub_file_name(&rendered.file_name, kepub);
     ReadingListResponse::Epub(rendered)
 }
@@ -414,12 +407,7 @@ fn sort_entries(entries: &mut [StoredEntry]) {
     });
 }
 
-fn capability_url(
-    path: &str,
-    token: &str,
-    id: Option<&str>,
-    kepub: Option<bool>,
-) -> String {
+fn capability_url(path: &str, token: &str, id: Option<&str>, kepub: Option<bool>) -> String {
     let mut url = worker::Url::parse(&format!("https://folio.invalid{path}"))
         .expect("the capability URL base is valid");
     {
@@ -480,12 +468,7 @@ fn forbidden() -> ReadingListResponse {
     ))
 }
 
-fn list_error(
-    status: u16,
-    title: &str,
-    message: &str,
-    tokens: &Tokens,
-) -> ReadingListResponse {
+fn list_error(status: u16, title: &str, message: &str, tokens: &Tokens) -> ReadingListResponse {
     error_page(
         status,
         title,
@@ -543,19 +526,12 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::future::Future;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct NoopWake;
-
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
 
     fn block_on<F: Future>(future: F) -> F::Output {
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut context = Context::from_waker(&waker);
-        let mut future = Box::pin(future);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
         loop {
             match future.as_mut().poll(&mut context) {
                 Poll::Ready(output) => return output,
@@ -616,10 +592,7 @@ mod tests {
                 id: id.to_string(),
                 entry: entry.clone(),
             });
-            self.ttls
-                .lock()
-                .unwrap()
-                .insert(id.to_string(), ttl_secs);
+            self.ttls.lock().unwrap().insert(id.to_string(), ttl_secs);
             Ok(())
         }
 
@@ -873,7 +846,10 @@ mod tests {
         assert_eq!(entries[0].entry.title, "A <title>");
         assert_eq!(entries[0].entry.saved_at, "2026-02-01T00:00:00Z");
         assert_eq!(ENTRY_TTL_SECS, 30 * 24 * 60 * 60);
-        assert_eq!(store.ttls.lock().unwrap().get("new-id"), Some(&ENTRY_TTL_SECS));
+        assert_eq!(
+            store.ttls.lock().unwrap().get("new-id"),
+            Some(&ENTRY_TTL_SECS)
+        );
     }
 
     #[test]
@@ -929,10 +905,7 @@ mod tests {
 
     #[test]
     fn html_escaping_covers_text_and_attribute_delimiters() {
-        assert_eq!(
-            escape_html("&<>\"'"),
-            "&amp;&lt;&gt;&quot;&#39;"
-        );
+        assert_eq!(escape_html("&<>\"'"), "&amp;&lt;&gt;&quot;&#39;");
     }
 
     #[test]
@@ -975,9 +948,15 @@ mod tests {
         assert!(page.body.contains("<ul>"));
         assert!(page.body.contains("<li>"));
         assert!(page.body.contains("<small>example.com</small>"));
-        assert!(page.body.contains("/read?token=list-secret&amp;id=new-id&amp;kepub=1"));
-        assert!(page.body.contains("/delete?token=list-secret&amp;id=new-id"));
-        assert!(page.body.contains(&format!("aria-label=\"Delete {escaped}\"")));
+        assert!(page
+            .body
+            .contains("/read?token=list-secret&amp;id=new-id&amp;kepub=1"));
+        assert!(page
+            .body
+            .contains("/delete?token=list-secret&amp;id=new-id"));
+        assert!(page
+            .body
+            .contains(&format!("aria-label=\"Delete {escaped}\"")));
         assert!(page.body.contains("min-height:44px"));
         assert!(!page.body.contains("display:flex"));
         assert!(!page.body.contains("display:grid"));
