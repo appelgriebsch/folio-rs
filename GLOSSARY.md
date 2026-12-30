@@ -1,7 +1,8 @@
 # Glossary — folio-rs
 
-Vocabulary for the Kobo delivery context (`docs/research/2/`). The file says
-what a term **is**, never how the code implements it.
+Vocabulary for the Kobo delivery and Worker deployment contexts
+(`docs/research/2/` and `docs/research/3/`). The file says what a term **is**,
+never how the code implements it.
 
 ## Reading list
 
@@ -34,6 +35,29 @@ Authorization headers.
 
 _Avoid_: magic link (implies email), signed URL (implies a signature
 scheme).
+
+## Production Worker
+
+The persistent Cloudflare Worker that serves production traffic and parents
+any **Worker Previews**.
+
+_Avoid_: production environment (ambiguous between Cloudflare and GitHub).
+
+## Worker Preview
+
+A named non-production deployment under an existing Cloudflare **production
+Worker**, with its own URL, secrets, and bindings. It is not a separate
+persistent Worker or a Version URL.
+
+_Avoid_: preview worker, version URL, Pages preview.
+
+## Staging
+
+The non-production surface used to validate a release before production. In
+folio, **staging** is a dedicated **Worker Preview**, not a separate
+persistent Worker.
+
+_Avoid_: staging Worker (implies a separate persistent Worker).
 
 ## KEPUB
 
