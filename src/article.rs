@@ -109,6 +109,9 @@ fn flat(text: &str) -> String {
 
 fn display_date(raw: &str) -> String {
     let trimmed = raw.trim();
+    if !trimmed.is_ascii() {
+        return trimmed.to_string();
+    }
     let normalized = trimmed.replace('/', "-");
     let bytes = normalized.as_bytes();
     if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
@@ -372,5 +375,10 @@ mod tests {
         assert_eq!(display_date("2025-09-15T17:00:27+00:00"), "Sep 15, 2025");
         assert_eq!(display_date("2024-05-06"), "May 6, 2024");
         assert_eq!(display_date("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn display_date_preserves_non_ascii_input_without_panicking() {
+        assert_eq!(display_date("2024-05-€"), "2024-05-€");
     }
 }
