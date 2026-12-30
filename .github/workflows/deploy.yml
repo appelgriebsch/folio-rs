@@ -11,10 +11,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   WRANGLER_VERSION: 4.158.0
   SMOKE_SOURCE_URL: https://example.com/
@@ -24,8 +20,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: staging
+    concurrency:
+      group: deploy-staging-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Preflight Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.STAGING_CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if test -z "${CLOUDFLARE_API_TOKEN:-}"; then
+            echo "STAGING_CLOUDFLARE_API_TOKEN is empty; set it on the staging GitHub environment" >&2
+            exit 1
+          fi
+          if test -z "${CLOUDFLARE_ACCOUNT_ID:-}"; then
+            echo "STAGING_CLOUDFLARE_ACCOUNT_ID is empty; set it on the staging GitHub environment" >&2
+            exit 1
+          fi
+          echo "Cloudflare credentials are present (values not printed)."
+      - name: Check reading list namespace configuration
+        working-directory: worker
+        run: |
+          set -euo pipefail
+          if grep -q 'REPLACE_WITH_' wrangler.toml; then
+            echo "Set all LIST KV namespace IDs in wrangler.toml before deploying" >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: wasm32-unknown-unknown
@@ -35,24 +57,34 @@ jobs:
       - run: worker-build --release
         working-directory: worker
       - run: npm install --no-save "wrangler@${{ env.WRANGLER_VERSION }}"
-      - name: Deploy staging
+      - name: Deploy staging Worker Preview
         working-directory: worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.STAGING_CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          set -o pipefail
-          npx wrangler deploy --env staging 2>&1 | tee /tmp/wrangler-deploy.log
-          grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' /tmp/wrangler-deploy.log | head -1 > /tmp/staging_url
+          set -euo pipefail
+          npx wrangler preview --env production --worker-name folio --name staging --json > /tmp/preview.json
+          jq -er '.preview.urls[0]' /tmp/preview.json > /tmp/staging_url
           if ! test -s /tmp/staging_url; then
-            echo "no *.workers.dev URL in wrangler output — configure a custom domain or check the deploy log" >&2
+            echo "no Preview URL in wrangler JSON output — check that the parent Worker has a workers.dev subdomain" >&2
             exit 1
           fi
       - name: Smoke staging
         run: |
+          set -euo pipefail
           URL=$(cat /tmp/staging_url)
           echo "smoke base: $URL"
           test "$(curl -fsS "$URL/health")" = "ok"
+          robots=$(curl -fsSI "$URL/health" | grep -i '^x-robots-tag:' || true)
+          echo "X-Robots-Tag: $robots"
+          echo "$robots" | grep -qi 'noindex'
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/list?token=invalid")
+          echo "list without a valid capability token -> $code (want 403)"
+          test "$code" = 403
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/read?token=invalid&id=missing&kepub=1")
+          echo "read without a valid capability token -> $code (want 403)"
+          test "$code" = 403
           code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/?sourceUrl=${{ env.SMOKE_SOURCE_URL }}&format=pdf")
           echo "epub-only route, format=pdf -> $code (want 400)"
           test "$code" = 400
@@ -70,9 +102,36 @@ jobs:
   production:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: staging
     environment: production
+    concurrency:
+      group: deploy-production-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Preflight Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if test -z "${CLOUDFLARE_API_TOKEN:-}"; then
+            echo "PRODUCTION_CLOUDFLARE_API_TOKEN is empty; set it on the production GitHub environment" >&2
+            exit 1
+          fi
+          if test -z "${CLOUDFLARE_ACCOUNT_ID:-}"; then
+            echo "PRODUCTION_CLOUDFLARE_ACCOUNT_ID is empty; set it on the production GitHub environment" >&2
+            exit 1
+          fi
+          echo "Cloudflare credentials are present (values not printed)."
+      - name: Check reading list namespace configuration
+        working-directory: worker
+        run: |
+          set -euo pipefail
+          if grep -q 'REPLACE_WITH_' wrangler.toml; then
+            echo "Set all LIST KV namespace IDs in wrangler.toml before deploying" >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: wasm32-unknown-unknown
@@ -87,4 +146,23 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler deploy --env production
+        run: |
+          set -o pipefail
+          npx wrangler deploy --env production 2>&1 | tee /tmp/wrangler-deploy.log
+          grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' /tmp/wrangler-deploy.log | head -1 > /tmp/production_url
+          if ! test -s /tmp/production_url; then
+            echo "no *.workers.dev URL in wrangler output — configure a custom domain or check the deploy log" >&2
+            exit 1
+          fi
+      - name: Smoke production
+        run: |
+          set -euo pipefail
+          URL=$(cat /tmp/production_url)
+          echo "smoke base: $URL"
+          test "$(curl -fsS "$URL/health")" = "ok"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/list?token=invalid")
+          echo "list without a valid capability token -> $code (want 403)"
+          test "$code" = 403
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/pdf" -H 'Content-Type: application/json' -d "{\"sourceUrl\":\"${{ env.SMOKE_SOURCE_URL }}\"}")
+          echo "POST /pdf without bearer -> $code (want 401)"
+          test "$code" = 401

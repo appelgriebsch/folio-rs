@@ -34,6 +34,10 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - run: cargo fmt --check
+        working-directory: worker
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: worker
       # worker-build 0.1.x is the last line that accepts worker@0.6; it pins a
       # bundled wasm-bindgen 0.2.105, so override with the wasm-bindgen matching worker/Cargo.lock.
       - run: cargo install worker-build --locked --version 0.1.14
@@ -43,3 +47,17 @@ jobs:
         working-directory: worker
       - run: cargo test --locked
         working-directory: worker
+      - name: Validate Wrangler TOML syntax
+        run: |
+          python3 - <<'EOF'
+          import tomllib
+          for path in ["worker/wrangler.toml", "worker/wrangler.local.toml"]:
+              with open(path, "rb") as fp:
+                  tomllib.load(fp)
+              print(f"{path}: valid TOML")
+          EOF
+      - name: Wrangler production dry-run
+        working-directory: worker
+        run: |
+          npm install --no-save "wrangler@4.158.0"
+          npx wrangler deploy --dry-run --env production

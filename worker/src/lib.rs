@@ -8,17 +8,21 @@
 //! <FOLIO_API_TOKEN>`; unauthenticated requests get 401 before any fetching
 //! or rendering. `GET /health` stays open.
 
+mod reading_list;
+mod wrangler_config;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use folio_rs::error::Error;
 use folio_rs::service::{self, Composed, RenderRequest};
 use folio_rs::Format;
+use reading_list::Tokens;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use worker::{
-    event, Context, Env, Headers, Method, RateLimiter, Request, Response, Result, RouteContext,
-    Router,
+    event, Context, Env, Headers, KvStore, Method, RateLimiter, Request, Response, Result,
+    RouteContext, Router,
 };
 
 #[wasm_bindgen]
@@ -49,19 +53,143 @@ struct Payload {
     format: Option<String>,
 }
 
+struct ReadingListConfig {
+    tokens: Tokens,
+    list: KvStore,
+}
+
+struct AppConfig {
+    reading_list: Option<ReadingListConfig>,
+}
+
+impl AppConfig {
+    fn from_env(env: &Env) -> Self {
+        let reading_list = (|| {
+            let tokens = Tokens::new(
+                env.secret("ADD_TOKEN").ok()?.to_string(),
+                env.secret("LIST_TOKEN").ok()?.to_string(),
+            )
+            .ok()?;
+            let list = env.kv("LIST").ok()?;
+            Some(ReadingListConfig { tokens, list })
+        })();
+        Self { reading_list }
+    }
+}
+
+#[worker::async_trait::async_trait(?Send)]
+impl reading_list::ReadingListStore for KvStore {
+    async fn list(&self) -> std::result::Result<Vec<reading_list::StoredEntry>, String> {
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        loop {
+            let mut options = KvStore::list(self).limit(1000);
+            if let Some(cursor) = cursor.take() {
+                options = options.cursor(cursor);
+            }
+            let page = options.execute().await.map_err(kv_error)?;
+            for key in page.keys {
+                let value = KvStore::get(self, &key.name)
+                    .text()
+                    .await
+                    .map_err(kv_error)?;
+                if let Some(value) = value {
+                    let entry = serde_json::from_str(&value).map_err(|err| err.to_string())?;
+                    entries.push(reading_list::StoredEntry {
+                        id: key.name,
+                        entry,
+                    });
+                }
+            }
+            if page.list_complete {
+                break;
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                return Err("KV list page did not include a cursor".to_string());
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn get(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<reading_list::StoredEntry>, String> {
+        let value = KvStore::get(self, id).text().await.map_err(kv_error)?;
+        value
+            .map(|value| {
+                let entry = serde_json::from_str(&value).map_err(|err| err.to_string())?;
+                Ok(reading_list::StoredEntry {
+                    id: id.to_string(),
+                    entry,
+                })
+            })
+            .transpose()
+    }
+
+    async fn put(
+        &self,
+        id: &str,
+        entry: &reading_list::ReadingListEntry,
+        ttl_secs: u64,
+    ) -> std::result::Result<(), String> {
+        let value = serde_json::to_string(entry).map_err(|err| err.to_string())?;
+        KvStore::put(self, id, value)
+            .map_err(kv_error)?
+            .expiration_ttl(ttl_secs)
+            .execute()
+            .await
+            .map_err(kv_error)
+    }
+
+    async fn delete(&self, id: &str) -> std::result::Result<(), String> {
+        KvStore::delete(self, id).await.map_err(kv_error)
+    }
+}
+
+struct FolioRenderer;
+
+#[worker::async_trait::async_trait(?Send)]
+impl reading_list::ArticleRenderer for FolioRenderer {
+    async fn render(
+        &self,
+        url: &str,
+    ) -> std::result::Result<reading_list::RenderedArticle, String> {
+        let rendered = service::render(RenderRequest {
+            url: url.to_string(),
+            format: Format::Epub,
+            verbose: false,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(reading_list::RenderedArticle {
+            bytes: rendered.bytes,
+            file_name: rendered.file_name,
+            title: rendered.title,
+        })
+    }
+}
+
 #[event(fetch)]
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    Router::new()
+    let config = AppConfig::from_env(&env);
+    Router::with_data(config)
         .get_async("/", handle_epub)
         .post_async("/", handle_epub)
         .get_async("/pdf", handle_pdf)
         .post_async("/pdf", handle_pdf)
         .get_async("/health", |_req, _ctx| async { Response::ok("ok") })
+        .get_async("/add", add_form_route)
+        .post_async("/add", add_route)
+        .get_async("/list", list_route)
+        .get_async("/delete", delete_route)
+        .get_async("/read", read_route)
         .run(req, env)
         .await
 }
 
-async fn handle_epub(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+async fn handle_epub(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
     if let Some(response) = rate_limit_response(&req, &ctx.env).await? {
         return Ok(response);
     }
@@ -115,7 +243,7 @@ async fn handle_epub(mut req: Request, ctx: RouteContext<()>) -> Result<Response
     }
 }
 
-async fn handle_pdf(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+async fn handle_pdf(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
     let secret = match ctx.env.secret(TOKEN_SECRET) {
         Ok(secret) if !secret.to_string().is_empty() => secret.to_string(),
         _ => return json_error(500, "FOLIO_API_TOKEN secret is not configured"),
@@ -168,6 +296,176 @@ async fn handle_pdf(mut req: Request, ctx: RouteContext<()>) -> Result<Response>
     pdf_via_browser(request, &ctx.env).await
 }
 
+async fn add_form_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let response =
+        reading_list::handle_add_form(&config.tokens, query.get("token").map(String::as_str));
+    reading_list_response(response)
+}
+
+async fn add_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let form = match req.form_data().await {
+        Ok(form) => form,
+        Err(_) => {
+            return reading_list_response(reading_list::bad_request(
+                "The form body could not be read.",
+            ))
+        }
+    };
+    let input = reading_list::AddForm {
+        token: form.get_field("token"),
+        source_url: form.get_field("sourceUrl"),
+        title: form.get_field("title"),
+    };
+    let response = reading_list::handle_add(
+        &config.list,
+        &config.tokens,
+        input,
+        random_key()?,
+        now_rfc3339(),
+    )
+    .await;
+    reading_list_response(response)
+}
+
+async fn list_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let response = reading_list::handle_list(
+        &config.list,
+        &config.tokens,
+        query.get("token").map(String::as_str),
+    )
+    .await;
+    reading_list_response(response)
+}
+
+async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let response = reading_list::handle_delete(
+        &config.list,
+        &config.tokens,
+        query.get("token").map(String::as_str),
+        query.get("id").map(String::as_str),
+    )
+    .await;
+    reading_list_response(response)
+}
+
+async fn read_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let url = req.url()?;
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let renderer = FolioRenderer;
+    let response = reading_list::handle_read(
+        &config.list,
+        &renderer,
+        &config.tokens,
+        query.get("token").map(String::as_str),
+        query.get("id").map(String::as_str),
+        query.get("kepub").map(String::as_str),
+    )
+    .await;
+    reading_list_response(response)
+}
+
+fn reading_list_response(response: reading_list::ReadingListResponse) -> Result<Response> {
+    match response {
+        reading_list::ReadingListResponse::Html(page) => {
+            let mut response = Response::from_html(&page.body)?.with_status(page.status);
+            response
+                .headers_mut()
+                .set("Content-Security-Policy", CONTENT_SECURITY_POLICY)?;
+            response.headers_mut().set("Cache-Control", NO_STORE)?;
+            Ok(response)
+        }
+        reading_list::ReadingListResponse::Redirect { status, location } => {
+            let mut response = Response::empty()?.with_status(status);
+            response.headers_mut().set("Location", &location)?;
+            response.headers_mut().set("Cache-Control", NO_STORE)?;
+            Ok(response)
+        }
+        reading_list::ReadingListResponse::Epub(rendered) => {
+            let mut response = file_response(
+                &rendered.bytes,
+                &rendered.file_name,
+                Format::Epub,
+                &rendered.title,
+            )?;
+            response.headers_mut().set("Cache-Control", NO_STORE)?;
+            Ok(response)
+        }
+    }
+}
+
+fn random_key() -> Result<String> {
+    let global = js_sys::global();
+    let crypto = js_sys::Reflect::get(&global, &JsValue::from_str("crypto"))?;
+    let random_uuid = js_sys::Reflect::get(&crypto, &JsValue::from_str("randomUUID"))?;
+    let random_uuid = random_uuid.dyn_into::<js_sys::Function>()?;
+    let value = random_uuid.call0(&crypto)?;
+    value.as_string().ok_or_else(|| {
+        worker::Error::RustError("crypto.randomUUID did not return a key".to_string())
+    })
+}
+
+fn now_rfc3339() -> String {
+    String::from(js_sys::Date::new_0().to_iso_string())
+}
+
+fn kv_error(err: worker::KvError) -> String {
+    match err {
+        worker::KvError::JavaScript(value) => format_js_error(&value),
+        worker::KvError::Serialization(err) => err.to_string(),
+        worker::KvError::InvalidKvStore(binding) => {
+            format!("KV binding is invalid: {binding}")
+        }
+    }
+}
+
 /// RFC 7235 bearer scheme (case-insensitive) with the shared token.
 fn bearer_matches(auth: Option<&str>, secret: &str) -> bool {
     if secret.is_empty() {
@@ -183,18 +481,18 @@ fn bearer_matches(auth: Option<&str>, secret: &str) -> bool {
 }
 
 /// Byte-wise equality without early exit, so the comparison time does not
-/// depend on where the token first differs.
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
+/// depend on where the token first differs. Accumulates the length difference
+/// and iterates over the expected length, reading missing provided bytes as
+/// zero.
+pub(crate) fn constant_time_eq(provided: &str, expected: &str) -> bool {
+    let provided = provided.as_bytes();
+    let expected = expected.as_bytes();
+    let mut difference = provided.len() ^ expected.len();
+    for (index, expected_byte) in expected.iter().enumerate() {
+        let provided_byte = provided.get(index).copied().unwrap_or(0);
+        difference |= usize::from(provided_byte ^ expected_byte);
     }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+    difference == 0
 }
 
 fn rate_limit_key(req: &Request) -> String {
@@ -211,27 +509,66 @@ fn rate_limit_exceeded(success: Option<bool>) -> bool {
     success != Some(true)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RateLimitFailure {
+    Exceeded,
+    MissingBinding,
+    CheckFailed,
+}
+
+fn rate_limit_failure_status(failure: &RateLimitFailure) -> u16 {
+    match failure {
+        RateLimitFailure::Exceeded => 429,
+        RateLimitFailure::MissingBinding | RateLimitFailure::CheckFailed => 500,
+    }
+}
+
+async fn rate_limit_failure(req: &Request, env: &Env) -> Option<RateLimitFailure> {
+    let limit: RateLimiter = match env.get_binding(RATE_LIMIT_BINDING) {
+        Ok(limit) => limit,
+        Err(_) => return Some(RateLimitFailure::MissingBinding),
+    };
+    let outcome = match limit.limit(rate_limit_key(req)).await {
+        Ok(outcome) => outcome,
+        Err(_) => return Some(RateLimitFailure::CheckFailed),
+    };
+    if rate_limit_exceeded(Some(outcome.success)) {
+        return Some(RateLimitFailure::Exceeded);
+    }
+    None
+}
+
 /// Returns `Some(429)` when the `GENERATE_LIMIT` binding rejects the request.
 /// The binding itself is a ship gate: without it the generate routes answer
 /// 500 rather than running unthrottled.
 async fn rate_limit_response(req: &Request, env: &Env) -> Result<Option<Response>> {
-    let limit: RateLimiter = match env.get_binding(RATE_LIMIT_BINDING) {
-        Ok(limit) => limit,
-        Err(_) => {
-            return Ok(Some(json_error(
-                500,
-                "rate limit binding is not configured; generate routes stay closed",
-            )?))
+    let Some(failure) = rate_limit_failure(req, env).await else {
+        return Ok(None);
+    };
+    match failure {
+        RateLimitFailure::Exceeded => Ok(Some(json_error(429, "rate limit exceeded")?)),
+        RateLimitFailure::MissingBinding => Ok(Some(json_error(
+            500,
+            "rate limit binding is not configured; generate routes stay closed",
+        )?)),
+        RateLimitFailure::CheckFailed => Ok(Some(json_error(500, "rate limit check failed")?)),
+    }
+}
+
+async fn reading_list_rate_limit_response(req: &Request, env: &Env) -> Result<Option<Response>> {
+    let Some(failure) = rate_limit_failure(req, env).await else {
+        return Ok(None);
+    };
+    let status = rate_limit_failure_status(&failure);
+    let message = match failure {
+        RateLimitFailure::Exceeded => "Too many requests. Try again later.",
+        RateLimitFailure::MissingBinding | RateLimitFailure::CheckFailed => {
+            "The reading list rate limit is unavailable. Try again."
         }
     };
-    let outcome = match limit.limit(rate_limit_key(req)).await {
-        Ok(outcome) => outcome,
-        Err(_) => return Ok(Some(json_error(500, "rate limit check failed")?)),
-    };
-    if rate_limit_exceeded(Some(outcome.success)) {
-        return Ok(Some(json_error(429, "rate limit exceeded")?));
-    }
-    Ok(None)
+    Ok(Some(reading_list_response(reading_list::service_error(
+        status, message,
+    ))?))
 }
 
 async fn pdf_via_browser(request: RenderRequest, env: &Env) -> Result<Response> {
@@ -371,11 +708,14 @@ fn status_for(err: &Error) -> u16 {
     }
 }
 
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'";
 const BROWSER_RENDER_TIMEOUT_MS: u32 = 30_000;
 const MAX_RENDER_HTML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const TOKEN_SECRET: &str = "FOLIO_API_TOKEN";
 const RATE_LIMIT_BINDING: &str = "GENERATE_LIMIT";
+/// Shared cache policy for every reading-list response.
+pub(crate) const NO_STORE: &str = "no-store";
 
 /// Race a Browser Rendering promise against a timer so a hung page cannot
 /// pin the Worker. When the runtime has no setTimeout, the promise is
@@ -417,7 +757,10 @@ fn format_js_error(err: &JsValue) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bearer_matches, content_disposition, rate_limit_exceeded, status_for, Payload};
+    use super::{
+        bearer_matches, content_disposition, rate_limit_exceeded, rate_limit_failure_status,
+        status_for, Payload, RateLimitFailure,
+    };
     use folio_rs::error::Error;
 
     #[test]
@@ -436,13 +779,26 @@ mod tests {
     }
 
     #[test]
-    fn constant_time_eq_matches_only_equal_strings() {
+    fn constant_time_eq_covers_equal_unequal_shorter_longer_and_empty() {
         use super::constant_time_eq;
-        assert!(constant_time_eq("secret", "secret"));
-        assert!(!constant_time_eq("secret", "secre"));
-        assert!(!constant_time_eq("secret", "secret2"));
-        assert!(!constant_time_eq("", "secret"));
-        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("secret", "secret"), "equal inputs");
+        assert!(!constant_time_eq("secret", "secreT"), "unequal inputs");
+        assert!(
+            !constant_time_eq("short", "much-longer-token"),
+            "provided shorter than expected"
+        );
+        assert!(
+            !constant_time_eq("much-longer-token", "short"),
+            "provided longer than expected"
+        );
+        assert!(!constant_time_eq("", "secret"), "empty provided");
+        assert!(!constant_time_eq("secret", ""), "empty expected");
+        assert!(constant_time_eq("", ""), "both empty");
+    }
+
+    #[test]
+    fn no_store_constant_is_the_shared_cache_policy() {
+        assert_eq!(super::NO_STORE, "no-store");
     }
 
     #[test]
@@ -450,6 +806,19 @@ mod tests {
         assert!(!rate_limit_exceeded(Some(true)));
         assert!(rate_limit_exceeded(Some(false)));
         assert!(rate_limit_exceeded(None));
+    }
+
+    #[test]
+    fn rate_limit_failures_map_to_http_statuses() {
+        assert_eq!(rate_limit_failure_status(&RateLimitFailure::Exceeded), 429);
+        assert_eq!(
+            rate_limit_failure_status(&RateLimitFailure::MissingBinding),
+            500
+        );
+        assert_eq!(
+            rate_limit_failure_status(&RateLimitFailure::CheckFailed),
+            500
+        );
     }
 
     #[test]
