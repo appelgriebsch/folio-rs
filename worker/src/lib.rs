@@ -8,6 +8,7 @@
 //! <FOLIO_API_TOKEN>`; unauthenticated requests get 401 before any fetching
 //! or rendering. `GET /health` stays open.
 
+mod deploy_config;
 mod reading_list;
 mod wrangler_config;
 

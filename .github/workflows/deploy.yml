@@ -16,12 +16,60 @@ env:
   SMOKE_SOURCE_URL: https://example.com/
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - run: cargo fmt --check
+        working-directory: worker
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: worker
+      - run: cargo install worker-build --locked --version 0.1.14
+      - run: cargo install wasm-bindgen-cli --locked --version 0.2.130
+      - run: echo "WASM_BINDGEN_BIN=$HOME/.cargo/bin/wasm-bindgen" >> "$GITHUB_ENV"
+      - run: worker-build --release
+        working-directory: worker
+      - run: cargo test --locked
+        working-directory: worker
+      - name: Validate Wrangler TOML syntax
+        run: |
+          python3 - <<'EOF'
+          import tomllib
+          for path in ["worker/wrangler.toml", "worker/wrangler.local.toml"]:
+              with open(path, "rb") as fp:
+                  tomllib.load(fp)
+              print(f"{path}: valid TOML")
+          EOF
+      - name: Wrangler production dry-run
+        working-directory: worker
+        run: |
+          npm install --no-save "wrangler@4.158.0"
+          npx wrangler deploy --dry-run --env production
+
   staging:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: [test, worker]
     environment: staging
     concurrency:
-      group: deploy-staging-${{ github.ref }}
+      group: deploy-staging
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,7 +153,7 @@ jobs:
     needs: staging
     environment: production
     concurrency:
-      group: deploy-production-${{ github.ref }}
+      group: deploy-production
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,10 +195,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           npx wrangler deploy --env production 2>&1 | tee /tmp/wrangler-deploy.log
-          grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' /tmp/wrangler-deploy.log | head -1 > /tmp/production_url
-          if ! test -s /tmp/production_url; then
+          if ! grep -oE -m1 'https://[a-zA-Z0-9.-]+\.workers\.dev' /tmp/wrangler-deploy.log > /tmp/production_url; then
             echo "no *.workers.dev URL in wrangler output — configure a custom domain or check the deploy log" >&2
             exit 1
           fi

@@ -174,9 +174,12 @@ available at `https://staging-folio.<subdomain>.workers.dev` with automatic
 
 `.github/workflows/deploy.yml` runs **only on pushes to main** — never from
 PRs — so Cloudflare credentials are never exposed to PR CI (`ci.yml` has no
-tokens either).
+tokens either). The `test` and `worker` jobs must pass the root and Worker
+checks before **Staging** starts; **Production** requires **Staging** to pass.
+The production deploy shell fails on errors and missing output URLs.
 
-- **Staging** (`environment: staging`, no approval): preflights Cloudflare
+- **Staging** (`environment: staging`, no approval, `needs: [test, worker]`):
+  preflights Cloudflare
   credentials, checks namespace placeholders, builds the wasm bundle with
   pinned `worker-build` 0.1.14 + `wasm-bindgen` 0.2.130, deploys the
   **Worker Preview** with
@@ -191,9 +194,10 @@ tokens either).
   `wrangler deploy --env production` (Worker `folio`), then runs health and
   negative-authentication smokes.
 
-Each job has its own concurrency group with `cancel-in-progress: false`, so a
-newer push does not cancel a running deploy. Credentials are checked before
-building and are never printed.
+Staging and Production each use a target-wide concurrency group with
+`cancel-in-progress: false`, so a newer push does not cancel a running deploy
+or run concurrently with it. Credentials are checked before building and are
+never printed.
 
 Secrets are environment-scoped and **not shared across envs**: set
 `STAGING_CLOUDFLARE_API_TOKEN` + `STAGING_CLOUDFLARE_ACCOUNT_ID` on the
