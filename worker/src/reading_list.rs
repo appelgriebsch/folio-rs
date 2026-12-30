@@ -489,6 +489,10 @@ fn html(page: HtmlPage) -> ReadingListResponse {
     ReadingListResponse::Html(page)
 }
 
+pub fn service_error(status: u16, message: &str) -> ReadingListResponse {
+    error_page(status, "Reading list unavailable", message, None)
+}
+
 pub fn bad_request(message: &str) -> ReadingListResponse {
     error_page(400, "Bad request", message, None)
 }
@@ -553,9 +557,9 @@ fn error_page(
 mod tests {
     use super::{
         bad_request, constant_time_eq, display_title, epub_file_name, escape_html, handle_add,
-        handle_add_form, handle_delete, handle_list, handle_read, AddForm, ArticleRenderer,
-        ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle, StoredEntry,
-        Tokens, ENTRY_TTL_SECS,
+        handle_add_form, handle_delete, handle_list, handle_read, service_error, AddForm,
+        ArticleRenderer, ReadingListEntry, ReadingListResponse, ReadingListStore, RenderedArticle,
+        StoredEntry, Tokens, ENTRY_TTL_SECS,
     };
     use std::collections::HashMap;
     use std::future::Future;
@@ -1387,5 +1391,23 @@ mod tests {
         )));
         assert_eq!(page.status, 200);
         assert_eq!(store.entries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn service_errors_are_html_and_do_not_contain_secrets() {
+        for (status, message) in [
+            (500, "The reading list is not configured."),
+            (429, "Too many requests. Try again later."),
+            (
+                500,
+                "The reading list rate limit is unavailable. Try again.",
+            ),
+        ] {
+            let page = html(service_error(status, message));
+            assert_eq!(page.status, status);
+            assert!(page.body.contains(message));
+            assert!(!page.body.contains("add-secret"));
+            assert!(!page.body.contains("list-secret"));
+        }
     }
 }

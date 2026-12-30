@@ -1,5 +1,5 @@
 name = "folio"
-main = "build/worker/shim.js"
+main = "build/worker/shim.mjs"
 compatibility_date = "2026-09-01"
 compatibility_flags = ["nodejs_compat"]
 
@@ -8,6 +8,46 @@ compatibility_flags = ["nodejs_compat"]
 [browser]
 binding = "BROWSER"
 
+# Ship gate: the generate routes check this binding per client IP and answer
+# 429 when over the limit. The Worker answers 500 if the binding is missing.
+[[ratelimits]]
+name = "GENERATE_LIMIT"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }
+
 [[kv_namespaces]]
 binding = "LIST"
 id = "REPLACE_WITH_LIST_NAMESPACE_ID"
+
+# Deploy targets (deploy.yml): staging deploys on push to main, production
+# via the GitHub `production` environment approval. Each env gets its own
+# Worker name, BROWSER binding, and rate-limit namespace.
+[env.staging]
+name = "folio-staging"
+
+[env.staging.browser]
+binding = "BROWSER"
+
+[[env.staging.ratelimits]]
+name = "GENERATE_LIMIT"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
+
+[[env.staging.kv_namespaces]]
+binding = "LIST"
+id = "REPLACE_WITH_STAGING_LIST_NAMESPACE_ID"
+
+[env.production]
+name = "folio"
+
+[env.production.browser]
+binding = "BROWSER"
+
+[[env.production.ratelimits]]
+name = "GENERATE_LIMIT"
+namespace_id = "1003"
+simple = { limit = 10, period = 60 }
+
+[[env.production.kv_namespaces]]
+binding = "LIST"
+id = "REPLACE_WITH_PRODUCTION_LIST_NAMESPACE_ID"

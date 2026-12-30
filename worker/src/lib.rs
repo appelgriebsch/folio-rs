@@ -1,9 +1,12 @@
 //! folio as a Cloudflare Worker.
 //!
-//! `GET /?sourceUrl=<article url>&format=epub|pdf` and the same fields as a
-//! JSON `POST /` body return the generated file for download. EPUB is built
-//! in-process; PDF is rendered from the composed article by the account's
-//! Browser Rendering binding (`BROWSER`).
+//! `GET /?sourceUrl=<article url>` and the same field as a JSON `POST /` body
+//! return the generated EPUB for download; both are public but rate limited
+//! by the `GENERATE_LIMIT` binding. `GET /pdf?sourceUrl=<article url>` and
+//! `POST /pdf` with a JSON body render a PDF through the account's Browser
+//! Rendering binding (`BROWSER`) and require `Authorization: Bearer
+//! <FOLIO_API_TOKEN>`; unauthenticated requests get 401 before any fetching
+//! or rendering. `GET /health` stays open.
 
 mod reading_list;
 
@@ -17,7 +20,8 @@ use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use worker::{
-    event, Context, Env, Headers, KvStore, Method, Request, Response, Result, RouteContext, Router,
+    event, Context, Env, Headers, KvStore, Method, RateLimiter, Request, Response, Result,
+    RouteContext, Router,
 };
 
 #[wasm_bindgen]
@@ -48,20 +52,27 @@ struct Payload {
     format: Option<String>,
 }
 
-struct AppConfig {
+struct ReadingListConfig {
     tokens: Tokens,
     list: KvStore,
 }
 
+struct AppConfig {
+    reading_list: Option<ReadingListConfig>,
+}
+
 impl AppConfig {
-    fn from_env(env: &Env) -> Result<Self> {
-        let tokens = Tokens::new(
-            env.secret("ADD_TOKEN")?.to_string(),
-            env.secret("LIST_TOKEN")?.to_string(),
-        )
-        .map_err(|err| worker::Error::RustError(err.to_string()))?;
-        let list = env.kv("LIST")?;
-        Ok(Self { tokens, list })
+    fn from_env(env: &Env) -> Self {
+        let reading_list = (|| {
+            let tokens = Tokens::new(
+                env.secret("ADD_TOKEN").ok()?.to_string(),
+                env.secret("LIST_TOKEN").ok()?.to_string(),
+            )
+            .ok()?;
+            let list = env.kv("LIST").ok()?;
+            Some(ReadingListConfig { tokens, list })
+        })();
+        Self { reading_list }
     }
 }
 
@@ -161,13 +172,12 @@ impl reading_list::ArticleRenderer for FolioRenderer {
 
 #[event(fetch)]
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let config = match AppConfig::from_env(&env) {
-        Ok(config) => config,
-        Err(_) => return Response::error("Worker configuration is incomplete", 500),
-    };
+    let config = AppConfig::from_env(&env);
     Router::with_data(config)
-        .get_async("/", handle)
-        .post_async("/", handle)
+        .get_async("/", handle_epub)
+        .post_async("/", handle_epub)
+        .get_async("/pdf", handle_pdf)
+        .post_async("/pdf", handle_pdf)
         .get_async("/health", |_req, _ctx| async { Response::ok("ok") })
         .get_async("/add", add_form_route)
         .post_async("/add", add_route)
@@ -178,15 +188,140 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .await
 }
 
+async fn handle_epub(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    if let Some(response) = rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let (source_url, format) = match req.method() {
+        Method::Get => {
+            let url = req.url()?;
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            (
+                query.get("sourceUrl").cloned(),
+                query.get("format").cloned(),
+            )
+        }
+        Method::Post => {
+            let payload: Payload = match req.json().await {
+                Ok(payload) => payload,
+                Err(_) => return json_error(400, "body must be a JSON object with sourceUrl"),
+            };
+            (payload.source_url, payload.format)
+        }
+        _ => return json_error(405, "use GET with query parameters or POST a JSON body"),
+    };
+    let source_url = match source_url {
+        Some(url) if !url.trim().is_empty() => url,
+        _ => return json_error(400, "missing sourceUrl"),
+    };
+    if let Some(word) = format.as_deref() {
+        match Format::parse(word) {
+            Some(Format::Pdf) => {
+                return json_error(400, "pdf requires POST /pdf with a bearer token")
+            }
+            Some(Format::Epub) => {}
+            None => return json_error(400, "format must be epub or pdf"),
+        }
+    }
+    if let Err(err) = service::require_public_http_url(&source_url) {
+        return json_error(400, &err.to_string());
+    }
+    let request = RenderRequest {
+        url: source_url,
+        format: Format::Epub,
+        verbose: false,
+    };
+    match service::render(request).await {
+        Ok(rendered) => file_response(
+            &rendered.bytes,
+            &rendered.file_name,
+            Format::Epub,
+            &rendered.title,
+        ),
+        Err(err) => json_error(status_for(&err), &err.to_string()),
+    }
+}
+
+async fn handle_pdf(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let secret = match ctx.env.secret(TOKEN_SECRET) {
+        Ok(secret) if !secret.to_string().is_empty() => secret.to_string(),
+        _ => return json_error(500, "FOLIO_API_TOKEN secret is not configured"),
+    };
+    let auth = req.headers().get("Authorization").ok().flatten();
+    if !bearer_matches(auth.as_deref(), &secret) {
+        let mut response = json_error(401, "missing or invalid bearer token")?;
+        response.headers_mut().set("WWW-Authenticate", "Bearer")?;
+        return Ok(response);
+    }
+    if let Some(response) = rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
+    let (source_url, format) = match req.method() {
+        Method::Get => {
+            let url = req.url()?;
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            (
+                query.get("sourceUrl").cloned(),
+                query.get("format").cloned(),
+            )
+        }
+        Method::Post => {
+            let payload: Payload = match req.json().await {
+                Ok(payload) => payload,
+                Err(_) => return json_error(400, "body must be a JSON object with sourceUrl"),
+            };
+            (payload.source_url, payload.format)
+        }
+        _ => return json_error(405, "use GET with query parameters or POST a JSON body"),
+    };
+    let source_url = match source_url {
+        Some(url) if !url.trim().is_empty() => url,
+        _ => return json_error(400, "missing sourceUrl"),
+    };
+    if let Some(word) = format.as_deref() {
+        match Format::parse(word) {
+            Some(Format::Pdf) => {}
+            _ => return json_error(400, "the /pdf route only renders pdf"),
+        }
+    }
+    if let Err(err) = service::require_public_http_url(&source_url) {
+        return json_error(400, &err.to_string());
+    }
+    let request = RenderRequest {
+        url: source_url,
+        format: Format::Pdf,
+        verbose: false,
+    };
+    pdf_via_browser(request, &ctx.env).await
+}
+
 async fn add_form_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
     let url = req.url()?;
     let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
     let response =
-        reading_list::handle_add_form(&ctx.data.tokens, query.get("token").map(String::as_str));
+        reading_list::handle_add_form(&config.tokens, query.get("token").map(String::as_str));
     reading_list_response(response)
 }
 
 async fn add_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
     let form = match req.form_data().await {
         Ok(form) => form,
         Err(_) => {
@@ -201,8 +336,8 @@ async fn add_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Res
         title: form.get_field("title"),
     };
     let response = reading_list::handle_add(
-        &ctx.data.list,
-        &ctx.data.tokens,
+        &config.list,
+        &config.tokens,
         input,
         random_key()?,
         now_rfc3339(),
@@ -212,11 +347,17 @@ async fn add_route(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Res
 }
 
 async fn list_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
     let url = req.url()?;
     let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
     let response = reading_list::handle_list(
-        &ctx.data.list,
-        &ctx.data.tokens,
+        &config.list,
+        &config.tokens,
         query.get("token").map(String::as_str),
     )
     .await;
@@ -224,11 +365,20 @@ async fn list_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Respon
 }
 
 async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
     let url = req.url()?;
     let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
     let response = reading_list::handle_delete(
-        &ctx.data.list,
-        &ctx.data.tokens,
+        &config.list,
+        &config.tokens,
         query.get("token").map(String::as_str),
         query.get("id").map(String::as_str),
     )
@@ -237,13 +387,22 @@ async fn delete_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Resp
 }
 
 async fn read_route(req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
+    let Some(config) = ctx.data.reading_list.as_ref() else {
+        return reading_list_response(reading_list::service_error(
+            500,
+            "The reading list is not configured.",
+        ));
+    };
+    if let Some(response) = reading_list_rate_limit_response(&req, &ctx.env).await? {
+        return Ok(response);
+    }
     let url = req.url()?;
     let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
     let renderer = FolioRenderer;
     let response = reading_list::handle_read(
-        &ctx.data.list,
+        &config.list,
         &renderer,
-        &ctx.data.tokens,
+        &config.tokens,
         query.get("token").map(String::as_str),
         query.get("id").map(String::as_str),
         query.get("kepub").map(String::as_str),
@@ -307,54 +466,109 @@ fn kv_error(err: worker::KvError) -> String {
     }
 }
 
-async fn handle(mut req: Request, ctx: RouteContext<AppConfig>) -> Result<Response> {
-    let (source_url, format) = match req.method() {
-        Method::Get => {
-            let url = req.url()?;
-            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-            let source_url = query.get("sourceUrl").cloned();
-            (source_url, query.get("format").cloned())
-        }
-        Method::Post => {
-            let payload: Payload = match req.json().await {
-                Ok(payload) => payload,
-                Err(_) => return json_error(400, "body must be a JSON object with sourceUrl"),
-            };
-            (payload.source_url, payload.format)
-        }
-        _ => return json_error(405, "use GET with query parameters or POST a JSON body"),
-    };
-    let source_url = match source_url {
-        Some(url) if !url.trim().is_empty() => url,
-        _ => return json_error(400, "missing sourceUrl"),
-    };
-    if let Err(err) = service::require_public_http_url(&source_url) {
-        return json_error(400, &err.to_string());
+/// RFC 7235 bearer scheme (case-insensitive) with the shared token.
+fn bearer_matches(auth: Option<&str>, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
     }
-    let format = match format.as_deref() {
-        Some(word) => match Format::parse(word) {
-            Some(format) => format,
-            None => return json_error(400, "format must be epub or pdf"),
-        },
-        None => Format::Epub,
+    let Some(header) = auth else {
+        return false;
     };
-    let request = RenderRequest {
-        url: source_url,
-        format,
-        verbose: false,
+    let Some((scheme, token)) = header.split_once(' ') else {
+        return false;
     };
-    match format {
-        Format::Epub => match service::render(request).await {
-            Ok(rendered) => file_response(
-                &rendered.bytes,
-                &rendered.file_name,
-                format,
-                &rendered.title,
-            ),
-            Err(err) => json_error(status_for(&err), &err.to_string()),
-        },
-        Format::Pdf => pdf_via_browser(request, &ctx.env).await,
+    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(token.trim(), secret)
+}
+
+/// Byte-wise equality without early exit, so the comparison time does not
+/// depend on where the token first differs.
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
     }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn rate_limit_key(req: &Request) -> String {
+    req.headers()
+        .get("CF-Connecting-IP")
+        .ok()
+        .flatten()
+        .filter(|ip| !ip.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// A missing `success` field counts as over the limit (fail closed).
+fn rate_limit_exceeded(success: Option<bool>) -> bool {
+    success != Some(true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RateLimitFailure {
+    Exceeded,
+    MissingBinding,
+    CheckFailed,
+}
+
+fn rate_limit_failure_status(failure: &RateLimitFailure) -> u16 {
+    match failure {
+        RateLimitFailure::Exceeded => 429,
+        RateLimitFailure::MissingBinding | RateLimitFailure::CheckFailed => 500,
+    }
+}
+
+async fn rate_limit_failure(req: &Request, env: &Env) -> Option<RateLimitFailure> {
+    let limit: RateLimiter = match env.get_binding(RATE_LIMIT_BINDING) {
+        Ok(limit) => limit,
+        Err(_) => return Some(RateLimitFailure::MissingBinding),
+    };
+    let outcome = match limit.limit(rate_limit_key(req)).await {
+        Ok(outcome) => outcome,
+        Err(_) => return Some(RateLimitFailure::CheckFailed),
+    };
+    if rate_limit_exceeded(Some(outcome.success)) {
+        return Some(RateLimitFailure::Exceeded);
+    }
+    None
+}
+
+/// Returns `Some(429)` when the `GENERATE_LIMIT` binding rejects the request.
+/// The binding itself is a ship gate: without it the generate routes answer
+/// 500 rather than running unthrottled.
+async fn rate_limit_response(req: &Request, env: &Env) -> Result<Option<Response>> {
+    let Some(failure) = rate_limit_failure(req, env).await else {
+        return Ok(None);
+    };
+    match failure {
+        RateLimitFailure::Exceeded => Ok(Some(json_error(429, "rate limit exceeded")?)),
+        RateLimitFailure::MissingBinding => Ok(Some(json_error(
+            500,
+            "rate limit binding is not configured; generate routes stay closed",
+        )?)),
+        RateLimitFailure::CheckFailed => Ok(Some(json_error(500, "rate limit check failed")?)),
+    }
+}
+
+async fn reading_list_rate_limit_response(req: &Request, env: &Env) -> Result<Option<Response>> {
+    let Some(failure) = rate_limit_failure(req, env).await else {
+        return Ok(None);
+    };
+    let status = rate_limit_failure_status(&failure);
+    let message = match failure {
+        RateLimitFailure::Exceeded => "Too many requests. Try again later.",
+        RateLimitFailure::MissingBinding | RateLimitFailure::CheckFailed => {
+            "The reading list rate limit is unavailable. Try again."
+        }
+    };
+    Ok(Some(reading_list_response(reading_list::service_error(
+        status, message,
+    ))?))
 }
 
 async fn pdf_via_browser(request: RenderRequest, env: &Env) -> Result<Response> {
@@ -498,6 +712,8 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'none'; st
 const BROWSER_RENDER_TIMEOUT_MS: u32 = 30_000;
 const MAX_RENDER_HTML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
+const TOKEN_SECRET: &str = "FOLIO_API_TOKEN";
+const RATE_LIMIT_BINDING: &str = "GENERATE_LIMIT";
 
 /// Race a Browser Rendering promise against a timer so a hung page cannot
 /// pin the Worker. When the runtime has no setTimeout, the promise is
@@ -539,8 +755,56 @@ fn format_js_error(err: &JsValue) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_disposition, status_for, Payload};
+    use super::{
+        bearer_matches, content_disposition, rate_limit_exceeded, rate_limit_failure_status,
+        status_for, Payload, RateLimitFailure,
+    };
     use folio_rs::error::Error;
+
+    #[test]
+    fn bearer_matches_requires_the_shared_token() {
+        assert!(!bearer_matches(None, "secret"));
+        assert!(!bearer_matches(Some(""), "secret"));
+        assert!(!bearer_matches(Some("Bearer"), "secret"));
+        assert!(!bearer_matches(Some("Bearer "), ""));
+        assert!(!bearer_matches(Some("Bearer wrong"), "secret"));
+        assert!(!bearer_matches(Some("Basic secret"), "secret"));
+        assert!(bearer_matches(Some("Bearer secret"), "secret"));
+        assert!(bearer_matches(Some("bearer secret"), "secret"));
+        assert!(bearer_matches(Some("Bearer  secret  "), "secret"));
+        assert!(!bearer_matches(Some("Bearer secret2"), "secret"));
+        assert!(!bearer_matches(Some("Bearer secret"), "secret2"));
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_equal_strings() {
+        use super::constant_time_eq;
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(!constant_time_eq("secret", "secre"));
+        assert!(!constant_time_eq("secret", "secret2"));
+        assert!(!constant_time_eq("", "secret"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn rate_limit_exceeded_fails_closed() {
+        assert!(!rate_limit_exceeded(Some(true)));
+        assert!(rate_limit_exceeded(Some(false)));
+        assert!(rate_limit_exceeded(None));
+    }
+
+    #[test]
+    fn rate_limit_failures_map_to_http_statuses() {
+        assert_eq!(rate_limit_failure_status(&RateLimitFailure::Exceeded), 429);
+        assert_eq!(
+            rate_limit_failure_status(&RateLimitFailure::MissingBinding),
+            500
+        );
+        assert_eq!(
+            rate_limit_failure_status(&RateLimitFailure::CheckFailed),
+            500
+        );
+    }
 
     #[test]
     fn status_for_maps_errors_to_statuses() {
