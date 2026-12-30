@@ -67,10 +67,6 @@ mod tests {
             block.contains("workers_dev = true"),
             "production must set workers_dev = true"
         );
-        assert!(
-            block.contains("preview_urls = true"),
-            "production must set preview_urls = true"
-        );
     }
 
     #[test]
@@ -98,26 +94,22 @@ mod tests {
     }
 
     #[test]
-    fn previews_block_has_staging_bindings() {
+    fn no_preview_blocks_or_preview_urls() {
         assert!(
-            WRANGLER.contains("[env.production.previews.browser]"),
-            "previews must repeat the BROWSER binding"
+            !WRANGLER.contains("[env.production.previews"),
+            "preview blocks must be absent"
         );
         assert!(
-            WRANGLER.contains("[[env.production.previews.ratelimits]]"),
-            "previews must bind GENERATE_LIMIT"
+            !WRANGLER.contains("preview_urls"),
+            "preview_urls must be absent"
         );
         assert!(
-            WRANGLER.contains("[[env.production.previews.kv_namespaces]]"),
-            "previews must bind LIST"
+            !WRANGLER.contains("REPLACE_WITH_STAGING_LIST_NAMESPACE_ID"),
+            "staging LIST namespace placeholder must be absent"
         );
         assert!(
-            WRANGLER.contains("namespace_id = \"1002\""),
-            "previews GENERATE_LIMIT must use namespace 1002"
-        );
-        assert!(
-            WRANGLER.contains("REPLACE_WITH_STAGING_LIST_NAMESPACE_ID"),
-            "previews must reference the staging LIST namespace placeholder"
+            !WRANGLER.contains("namespace_id = \"1002\""),
+            "staging GENERATE_LIMIT namespace 1002 must be absent"
         );
     }
 

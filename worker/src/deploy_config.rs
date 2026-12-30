@@ -21,22 +21,28 @@ mod tests {
     }
 
     #[test]
-    fn staging_waits_for_root_and_worker_tests() {
-        let staging = block("  staging:\n", "  production:\n");
-        assert!(staging.contains("    needs: [test, worker]\n"));
+    fn production_waits_for_root_and_worker_tests() {
+        let production = &DEPLOY[DEPLOY.find("  production:\n").unwrap()..];
+        assert!(production.contains("    needs: [test, worker]\n"));
 
         let test = block("  test:\n", "  worker:\n");
         assert!(test.contains("      - run: cargo test --locked\n"));
 
-        let worker = block("  worker:\n", "  staging:\n");
+        let worker = block("  worker:\n", "  production:\n");
         assert!(worker
             .contains("      - run: cargo test --locked\n        working-directory: worker\n"));
     }
 
     #[test]
     fn deployment_concurrency_is_target_wide() {
-        let staging = block("  staging:\n", "  production:\n");
-        assert!(staging.contains("      group: deploy-staging\n"));
+        assert!(
+            !DEPLOY.contains("  staging:\n"),
+            "staging job must be absent"
+        );
+        assert!(
+            !DEPLOY.contains("group: deploy-staging\n"),
+            "deploy-staging concurrency group must be absent"
+        );
 
         let production = &DEPLOY[DEPLOY.find("  production:\n").unwrap()..];
         assert!(production.contains("      group: deploy-production\n"));

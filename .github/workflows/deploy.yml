@@ -63,94 +63,10 @@ jobs:
           npm install --no-save "wrangler@4.158.0"
           npx wrangler deploy --dry-run --env production
 
-  staging:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: [test, worker]
-    environment: staging
-    concurrency:
-      group: deploy-staging
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Preflight Cloudflare credentials
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.STAGING_CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          if test -z "${CLOUDFLARE_API_TOKEN:-}"; then
-            echo "STAGING_CLOUDFLARE_API_TOKEN is empty; set it on the staging GitHub environment" >&2
-            exit 1
-          fi
-          if test -z "${CLOUDFLARE_ACCOUNT_ID:-}"; then
-            echo "STAGING_CLOUDFLARE_ACCOUNT_ID is empty; set it on the staging GitHub environment" >&2
-            exit 1
-          fi
-          echo "Cloudflare credentials are present (values not printed)."
-      - name: Check reading list namespace configuration
-        working-directory: worker
-        run: |
-          set -euo pipefail
-          if grep -q 'REPLACE_WITH_' wrangler.toml; then
-            echo "Set all LIST KV namespace IDs in wrangler.toml before deploying" >&2
-            exit 1
-          fi
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: wasm32-unknown-unknown
-      - run: cargo install worker-build --locked --version 0.1.14
-      - run: cargo install wasm-bindgen-cli --locked --version 0.2.130
-      - run: echo "WASM_BINDGEN_BIN=$HOME/.cargo/bin/wasm-bindgen" >> "$GITHUB_ENV"
-      - run: worker-build --release
-        working-directory: worker
-      - run: npm install --no-save "wrangler@${{ env.WRANGLER_VERSION }}"
-      - name: Deploy staging Worker Preview
-        working-directory: worker
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.STAGING_CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          npx wrangler preview --env production --worker-name folio --name staging --json > /tmp/preview.json
-          jq -er '.preview.urls[0]' /tmp/preview.json > /tmp/staging_url
-          if ! test -s /tmp/staging_url; then
-            echo "no Preview URL in wrangler JSON output — check that the parent Worker has a workers.dev subdomain" >&2
-            exit 1
-          fi
-      - name: Smoke staging
-        run: |
-          set -euo pipefail
-          URL=$(cat /tmp/staging_url)
-          echo "smoke base: $URL"
-          test "$(curl -fsS "$URL/health")" = "ok"
-          robots=$(curl -fsSI "$URL/health" | grep -i '^x-robots-tag:' || true)
-          echo "X-Robots-Tag: $robots"
-          echo "$robots" | grep -qi 'noindex'
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/list?token=invalid")
-          echo "list without a valid capability token -> $code (want 403)"
-          test "$code" = 403
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/read?token=invalid&id=missing&kepub=1")
-          echo "read without a valid capability token -> $code (want 403)"
-          test "$code" = 403
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/?sourceUrl=${{ env.SMOKE_SOURCE_URL }}&format=pdf")
-          echo "epub-only route, format=pdf -> $code (want 400)"
-          test "$code" = 400
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/pdf" -H 'Content-Type: application/json' -d "{\"sourceUrl\":\"${{ env.SMOKE_SOURCE_URL }}\"}")
-          echo "POST /pdf without bearer -> $code (want 401)"
-          test "$code" = 401
-          code=$(curl -s -o /tmp/smoke.epub -w '%{http_code}' "$URL/?sourceUrl=${{ env.SMOKE_SOURCE_URL }}&format=epub")
-          echo "epub generate -> $code (want 200, or 422 if the page has no article)"
-          if test "$code" = 200; then
-            head -c 2 /tmp/smoke.epub | grep -q PK
-          else
-            test "$code" = 422
-          fi
-
   production:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: staging
+    needs: [test, worker]
     environment: production
     concurrency:
       group: deploy-production
