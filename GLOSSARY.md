@@ -1,0 +1,45 @@
+# Glossary — folio-rs
+
+Vocabulary for the Kobo delivery context (`docs/research/2/`). The file says
+what a term **is**, never how the code implements it.
+
+## Reading list
+
+The set of article URLs saved in the worker's storage, shown newest first.
+The **list URL** renders it as one plain-HTML page. Entries expire after 30
+days.
+
+_Avoid_: queue, wishlist, reading queue.
+
+## Add URL
+
+The **capability URL**, bookmarked on the phone or computer, whose token
+permits saving article URLs to the **reading list**. Opens a small form.
+
+_Avoid_: submit endpoint, capture URL.
+
+## List URL
+
+The **capability URL**, saved in the Kobo browser's favourites, whose token
+permits reading the **reading list** and deleting entries, but not adding
+them.
+
+_Avoid_: Kobo URL, device URL, view URL.
+
+## Capability URL
+
+A URL whose high-entropy token grants access without a login flow. Required
+on every device-facing endpoint because the stock Kobo browser cannot send
+Authorization headers.
+
+_Avoid_: magic link (implies email), signed URL (implies a signature
+scheme).
+
+## KEPUB
+
+Kobo's EPUB flavour. A file named `.kepub.epub` triggers Kobo's WebKit
+rendering path with faster page turns and reading statistics, per
+kobolabs/epub-spec. Folio's KEPUB variant changes the file name; Kobo-specific
+metadata markup is out of scope.
+
+_Avoid_: Kobo format (ambiguous), kepub metadata (the out-of-scope part).
