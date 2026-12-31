@@ -160,8 +160,8 @@ Production uses a target-wide concurrency group with `cancel-in-progress:
 false`, so a newer push does not cancel a running deploy or run concurrently
 with it. Credentials are checked before building and are never printed.
 
-Secrets are environment-scoped: set `PRODUCTION_CLOUDFLARE_API_TOKEN` +
-`PRODUCTION_CLOUDFLARE_ACCOUNT_ID` on the `production` GitHub environment.
+Secrets are environment-scoped: set `CLOUDFLARE_API_TOKEN` +
+`CLOUDFLARE_ACCOUNT_ID` on the `production` GitHub environment.
 `wrangler` is pinned to 4.158.0 in the workflow, and the GitHub Actions are
 SHA-pinned like in `ci.yml`.
 

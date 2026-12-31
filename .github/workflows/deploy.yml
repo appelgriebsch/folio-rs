@@ -75,16 +75,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Preflight Cloudflare credentials
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           if test -z "${CLOUDFLARE_API_TOKEN:-}"; then
-            echo "PRODUCTION_CLOUDFLARE_API_TOKEN is empty; set it on the production GitHub environment" >&2
+            echo "CLOUDFLARE_API_TOKEN is empty; set it on the production GitHub environment" >&2
             exit 1
           fi
           if test -z "${CLOUDFLARE_ACCOUNT_ID:-}"; then
-            echo "PRODUCTION_CLOUDFLARE_ACCOUNT_ID is empty; set it on the production GitHub environment" >&2
+            echo "CLOUDFLARE_ACCOUNT_ID is empty; set it on the production GitHub environment" >&2
             exit 1
           fi
           echo "Cloudflare credentials are present (values not printed)."
@@ -108,8 +108,8 @@ jobs:
       - name: Deploy production
         working-directory: worker
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PRODUCTION_CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           npx wrangler deploy --env production 2>&1 | tee /tmp/wrangler-deploy.log
