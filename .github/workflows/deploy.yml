@@ -122,6 +122,8 @@ jobs:
           set -euo pipefail
           URL=$(cat /tmp/production_url)
           echo "smoke base: $URL"
+          echo "waiting for edge propagation..."
+          sleep 15
           test "$(curl -fsS "$URL/health")" = "ok"
           code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/list?token=invalid")
           echo "list without a valid capability token -> $code (want 403)"
