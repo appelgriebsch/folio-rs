@@ -88,8 +88,8 @@ mod tests {
             "production GENERATE_LIMIT must use namespace 1003"
         );
         assert!(
-            WRANGLER.contains("REPLACE_WITH_PRODUCTION_LIST_NAMESPACE_ID"),
-            "production must reference the production LIST namespace placeholder"
+            WRANGLER.contains("id = \"5846ca3e7c57435f8f3c3c4597104d42\""),
+            "production must reference the production LIST namespace ID"
         );
     }
 
@@ -140,8 +140,8 @@ mod tests {
             "local GENERATE_LIMIT must use namespace 1001"
         );
         assert!(
-            WRANGLER_LOCAL.contains("REPLACE_WITH_LIST_NAMESPACE_ID"),
-            "local config must reference the local LIST namespace placeholder"
+            WRANGLER_LOCAL.contains("id = \"288f59ffbbf547b88c246d56c530745e\""),
+            "local config must reference the local LIST namespace ID"
         );
     }
 
