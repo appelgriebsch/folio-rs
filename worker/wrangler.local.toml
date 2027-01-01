@@ -13,4 +13,4 @@ simple = { limit = 10, period = 60 }
 
 [[kv_namespaces]]
 binding = "LIST"
-id = "REPLACE_WITH_LIST_NAMESPACE_ID"
+id = "288f59ffbbf547b88c246d56c530745e"

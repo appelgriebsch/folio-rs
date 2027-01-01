@@ -24,4 +24,4 @@ simple = { limit = 10, period = 60 }
 
 [[env.production.kv_namespaces]]
 binding = "LIST"
-id = "REPLACE_WITH_PRODUCTION_LIST_NAMESPACE_ID"
+id = "5846ca3e7c57435f8f3c3c4597104d42"
